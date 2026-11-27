@@ -15,6 +15,10 @@ import (
 const Schema = `
 CREATE TABLE IF NOT EXISTS channels (
     jid TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    approved INTEGER NOT NULL DEFAULT 0,
+    present INTEGER NOT NULL DEFAULT 1,
+    personal INTEGER NOT NULL DEFAULT 0,
     next_task INTEGER NOT NULL DEFAULT 1,
     next_reminder INTEGER NOT NULL DEFAULT 1
 );
@@ -55,6 +59,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     message_id TEXT NOT NULL,
     body TEXT,
     memory TEXT NOT NULL,
+    context_text TEXT NOT NULL,
     assignees TEXT NOT NULL,
     received_at INTEGER NOT NULL,
     processed_at INTEGER,
@@ -86,7 +91,6 @@ type Service struct {
 	Log         *slog.Logger
 	Location    *time.Location
 	WakeWord    string
-	Allowed     map[string]bool
 	sends       sync.Mutex
 }
 
@@ -94,6 +98,7 @@ type Message struct {
 	Channel, Sender, ID, Body, Original string
 	Time                      time.Time
 	Assignees []string
+	Personal bool
 }
 
 type Task struct {
@@ -104,13 +109,9 @@ type Task struct {
 	SentAt     sql.NullInt64
 }
 
-func (s *Service) permits(channel string) bool {
-	return len(s.Allowed) == 0 || s.Allowed[channel]
-}
-
 func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	now := time.Now()
-	if !s.permits(m.Channel) || m.ID == "" || m.Sender == ""  ||
+	if m.Channel == "" || m.ID == "" || m.Sender == ""  ||
 		m.Time.Before(now.Add(-24*time.Hour)) || m.Time.After(now.Add(2*time.Minute)) {
 		return nil
 	}
@@ -119,13 +120,14 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid) VALUES (?)`, m.Channel); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid, personal, approved) VALUES (?, ?, ?)`, m.Channel, m.Personal, m.Personal); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO inbox (channel, sender, message_id, body, memory, assignees, received_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel, sender, message_id) DO NOTHING`,
-		m.Channel, m.Sender, m.ID, m.Body, m.Original, encodeMentions(m.Assignees), m.Time.Unix()); err != nil {
+		INSERT INTO inbox (channel, sender, message_id, body, memory, context_text, assignees, received_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM channels WHERE jid=? AND approved=1 AND present=1 AND personal=?)
+		ON CONFLICT(channel, sender, message_id) DO NOTHING`,
+		m.Channel, m.Sender, m.ID, m.Body, m.Original, m.Body, encodeMentions(m.Assignees), m.Time.Unix(), m.Channel, m.Personal); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -194,7 +196,7 @@ func (s *Service) work(ctx context.Context, name string, next func(context.Conte
 	}
 }
 
-func (s *Service) interpret(ctx context.Context, body string, now time.Time) (Action, string) {
+func (s *Service) interpret(ctx context.Context, body string, now time.Time, history []string) (Action, string) {
 	command, rest, _ := strings.Cut(strings.TrimSpace(body), " ")
 	switch {
 	case len(body) > 8000:
@@ -210,9 +212,16 @@ func (s *Service) interpret(ctx context.Context, body string, now time.Time) (Ac
 	case s.AI == nil:
 		return Action{}, s.help()
 	default:
-		a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String())
-		if a.Kind == Chat {
-			return Action{}, "Hey! Need a hand with a task or a reminder?"
+		a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String(), history)
+		if err == nil && a.Kind == OutsideScope {
+			return Action{}, "I only know what's been shared with me in this chat."
+		}
+		if err == nil && (a.Kind == Chat || a.Kind == Ask) {
+			answer := strings.TrimSpace(a.Reply)
+			if answer == "" || len(answer) > 2000 {
+				answer = "Hey! What can I help with?"
+			}
+			return Action{}, answer
 		}
 		if errors.Is(err, ErrNoAction) {
 			return Action{}, ""
@@ -234,9 +243,12 @@ func (s *Service) help() string {
 func (s *Service) process(ctx context.Context) (bool, error) {
 	var seq, received int64
 	var channel, body, assignees string
-	err := s.DB.QueryRowContext(ctx, `SELECT seq, channel, body, received_at, assignees FROM inbox
-		WHERE body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
-		ORDER BY seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &assignees)
+	var personal bool
+	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal
+		FROM inbox i JOIN channels c ON i.channel=c.jid
+		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
+		  AND c.approved=1 AND c.present=1
+		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &assignees, &personal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -244,24 +256,30 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
+	var history []string
+	if s.AI != nil && len(body) <= 8000 && !strings.HasPrefix(strings.ToLower(body), "/task ") {
+		history, err = s.recentContext(ctx, channel, seq)
+		if err != nil {
+			return false, err
+		}
+	}
 	now := time.Now()
-	var action Action
-	var output string
+	action, output := s.interpret(ctx, body, time.Unix(received, 0), history)
 	var reminder int64
-	if s.permits(channel) {
-		action, output = s.interpret(ctx, body, time.Unix(received, 0))
-		if output == "" && action.Kind != "" {
-			if action.Kind == Create && assignees != "[]" {
-				action.Kind = CreateReminder
-				tomorrow := now.In(s.Location).AddDate(0, 0, 1)
-				action.RemindAt = tomorrow.Format("2006-01-02") + " 09:00"
-			}
-			action, reminder, err = action.validate(now, s.Location)
-			if errors.Is(err, ErrUnclear) {
-				output = s.help()
-			} else if err != nil {
-				output = err.Error()
-			}
+	if personal && action.Kind != "" && action.Kind != Memory {
+		output = "I keep tasks and reminders in the group where they were added."
+	}
+	if output == "" && action.Kind != "" {
+		if action.Kind == Create && assignees != "[]" {
+			action.Kind = CreateReminder
+			tomorrow := now.In(s.Location).AddDate(0, 0, 1)
+			action.RemindAt = tomorrow.Format("2006-01-02") + " 09:00"
+		}
+		action, reminder, err = action.validate(now, s.Location)
+		if errors.Is(err, ErrUnclear) {
+			output = s.help()
+		} else if err != nil {
+			output = err.Error()
 		}
 	}
 
@@ -276,17 +294,20 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE name='paused'`).Scan(&paused); err != nil || paused {
 		return false, err
 	}
+	var approved bool
+	err = tx.QueryRowContext(ctx, `SELECT approved AND present FROM channels WHERE jid=?`, channel).Scan(&approved)
+	if err != nil || !approved {
+		return false, err
+	}
 	var reply, replyID any
-	if s.permits(channel) {
-		if output == "" && action.Kind != "" {
-			output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, assignees)
-			if err != nil {
-				return false, err
-			}
+	if output == "" && action.Kind != "" {
+		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, assignees)
+		if err != nil {
+			return false, err
 		}
-		if output != "" {
-			reply, replyID = output, s.Sender.NewMessageID()
-		}
+	}
+	if output != "" {
+		reply, replyID = output, s.Sender.NewMessageID()
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, reply_id=?, retry_at=? WHERE seq=?`,
 		now.Unix(), reply, replyID, now.Unix(), seq)

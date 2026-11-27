@@ -1,0 +1,350 @@
+package wa
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"ziqx/whatsapp-assistant/internal/group"
+	"ziqx/whatsapp-assistant/internal/sqlite"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+	"rsc.io/qr"
+)
+
+type Receiver interface {
+	Enqueue(context.Context, group.Message) error
+	ObserveGroup(context.Context, string, string, bool) error
+}
+
+type Adapter struct {
+	path     string
+	log      *slog.Logger
+	wakeWord *regexp.Regexp
+	client   atomic.Pointer[whatsmeow.Client]
+	mu       sync.Mutex
+	state    string
+	image    []byte
+	request  chan struct{}
+}
+
+func New(path, wakeWord string, log *slog.Logger) *Adapter {
+	pattern := `(?i)(^|[^\pL\pN_@])` + regexp.QuoteMeta(wakeWord) + `([^\pL\pN_@]|$)`
+	return &Adapter{path: path, log: log, wakeWord: regexp.MustCompile(pattern), state: "Starting", request: make(chan struct{}, 1)}
+}
+
+func (a *Adapter) State() string {
+	if a.Ready() {
+		return "Connected"
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state
+}
+
+func (a *Adapter) RequestPair() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state != "Unpaired" {
+		return false
+	}
+	a.state = "Pairing"
+	a.request <- struct{}{}
+	return true
+}
+
+func (a *Adapter) QR() []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.image
+}
+
+func (a *Adapter) setState(state string) {
+	a.mu.Lock()
+	a.state = state
+	a.image = nil
+	a.mu.Unlock()
+}
+
+func (a *Adapter) Ready() bool {
+	client := a.client.Load()
+	return client != nil && client.IsConnected() && client.IsLoggedIn()
+}
+
+func (a *Adapter) NewMessageID() string {
+	var data [12]byte
+	rand.Read(data[:])
+	return "3EB0" + strings.ToUpper(hex.EncodeToString(data[:]))
+}
+
+func (a *Adapter) Send(ctx context.Context, channel, id, text string, mentions []string) error {
+	jid, err := types.ParseJID(channel)
+	if err != nil || jid.Server != types.GroupServer && !mentionable(jid) {
+		return errors.New("invalid WhatsApp chat recipient")
+	}
+	client := a.client.Load()
+	if client == nil || !client.IsLoggedIn() || !client.IsConnected() {
+		return errors.New("group WhatsApp connection is offline")
+	}
+	message := &waE2E.Message{Conversation: proto.String(text)}
+	if len(mentions) != 0 {
+		if jid.Server != types.GroupServer {
+			return errors.New("reminder mentions require a group")
+		}
+		var tags []string
+		for _, mention := range mentions {
+			jid, err := types.ParseJID(mention)
+			if err != nil || !mentionable(jid) {
+				return errors.New("invalid WhatsApp mention")
+			}
+			tags = append(tags, "@"+jid.User)
+		}
+		message = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(strings.Join(tags, " ") + " " + text),
+			ContextInfo: &waE2E.ContextInfo{MentionedJID: mentions},
+		}}
+	}
+	_, err = client.SendMessage(ctx, jid, message, whatsmeow.SendRequestExtra{ID: id, Timeout: 10 * time.Second})
+	if err != nil {
+		return errors.New("WhatsApp did not confirm the group message")
+	}
+	return nil
+}
+
+func (a *Adapter) Run(ctx context.Context, receiver Receiver) {
+	for ctx.Err() == nil {
+		err := a.runStore(ctx, receiver)
+		if ctx.Err() != nil {
+			return
+		}
+		a.log.Warn("group WhatsApp session unavailable", "error", err)
+		a.setState("Unavailable")
+		if !wait(ctx, 20*time.Second) {
+			return
+		}
+	}
+}
+
+func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
+	dsn, err := sqlite.DSN(a.path)
+	if err != nil {
+		return err
+	}
+	container, err := sqlstore.New(ctx, "sqlite3", dsn, nil)
+	if err != nil {
+		return err
+	}
+	defer container.Close()
+	for ctx.Err() == nil {
+		device, err := container.GetFirstDevice(ctx)
+		if err != nil {
+			return err
+		}
+		client := whatsmeow.NewClient(device, nil)
+		client.SynchronousAck = true
+		client.InitialAutoReconnect = true
+		ownPhone, ownLID := device.GetJID().ToNonAD(), device.GetLID().ToNonAD()
+		if ownPhone.IsEmpty() {
+			a.setState("Unpaired")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-a.request:
+			}
+			if err := a.pair(ctx, client); err != nil && ctx.Err() == nil {
+				a.log.Warn("group WhatsApp pairing did not finish", "error", err)
+			}
+			continue
+		}
+		terminal := make(chan struct{}, 1)
+		client.AddEventHandlerWithSuccessStatus(func(event any) bool {
+			switch e := event.(type) {
+			case *events.Message:
+				message, ok := a.inbound(e, ownPhone, ownLID)
+				if !ok {
+					return true
+				}
+				if err := receiver.Enqueue(ctx, message); err != nil {
+					a.log.Warn("group command could not be saved", "error", err)
+					return false
+				}
+			case *events.JoinedGroup:
+				if err := receiver.ObserveGroup(ctx, e.JID.String(), e.Name, true); err != nil {
+					a.log.Warn("new group could not be saved", "error", err)
+					return false
+				}
+			case *events.GroupInfo:
+				if e.Delete != nil || containsJID(e.Leave, ownPhone, ownLID) {
+					if err := receiver.ObserveGroup(ctx, e.JID.String(), "", false); err != nil {
+						a.log.Warn("group departure could not be saved", "error", err)
+						return false
+					}
+				} else if e.Name != nil {
+					if err := receiver.ObserveGroup(ctx, e.JID.String(), e.Name.Name, true); err != nil {
+						return false
+					}
+				}
+			case *events.LoggedOut, *events.StreamReplaced, *events.ClientOutdated, *events.ConnectFailure, *events.TempBan:
+				select {
+				case terminal <- struct{}{}:
+				default:
+				}
+			}
+			return true
+		})
+		a.setState("Connecting")
+		a.client.Store(client)
+		err = client.ConnectContext(ctx)
+		if err == nil {
+			a.setState("Disconnected")
+			select {
+			case <-terminal:
+			case <-ctx.Done():
+			}
+		}
+		a.client.Store(nil)
+		client.Disconnect()
+		if ctx.Err() == nil {
+			if err != nil {
+				a.log.Warn("group WhatsApp connection failed; will retry")
+			}
+			a.setState("Disconnected")
+			if !wait(ctx, 15*time.Second) {
+				return ctx.Err()
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (a *Adapter) pair(ctx context.Context, client *whatsmeow.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	client.InitialAutoReconnect = false
+	client.EnableAutoReconnect = false
+	channel, err := client.GetQRChannel(ctx)
+	if err != nil {
+		return err
+	}
+	defer client.Disconnect()
+	if err := client.ConnectContext(ctx); err != nil {
+		return errors.New("could not start the WhatsApp pairing connection")
+	}
+	for item := range channel {
+		switch item.Event {
+		case whatsmeow.QRChannelEventCode:
+			code, err := qr.Encode(item.Code, qr.M)
+			if err != nil {
+				return err
+			}
+			code.Scale = 6
+			a.mu.Lock()
+			a.image = code.PNG()
+			a.mu.Unlock()
+		case whatsmeow.QRChannelSuccess.Event:
+			return nil
+		default:
+			return errors.New("WhatsApp did not accept the pairing attempt")
+		}
+	}
+	return errors.New("pairing expired")
+}
+
+func wait(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func mentionable(jid types.JID) bool {
+	return jid.User != "" && (jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer ||
+		jid.Server == types.HostedServer || jid.Server == types.HostedLIDServer)
+}
+
+func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (group.Message, bool) {
+	info := event.Info
+	personal := !info.IsGroup
+	if info.IsFromMe || event.IsEdit || personal && (!mentionable(info.Chat) || !mentionable(info.Sender)) ||
+		!personal && info.Chat.Server != types.GroupServer {
+		return group.Message{}, false
+	}
+	extended := event.Message.GetExtendedTextMessage()
+	original := event.Message.GetConversation()
+	if original == "" {
+		original = extended.GetText()
+	}
+	if strings.TrimSpace(original) == "" {
+		return group.Message{}, false
+	}
+	body, called := a.removeWake(original, a.wakeWord)
+	var assignees []string
+	seen := make(map[string]bool)
+	for _, raw := range extended.GetContextInfo().GetMentionedJID() {
+		jid, err := types.ParseJID(raw)
+		if err != nil || !mentionable(jid) {
+			continue
+		}
+		jid = jid.ToNonAD()
+		token := regexp.MustCompile(`(^|[^\pL\pN_@])@` + regexp.QuoteMeta(jid.User) + `([^\pL\pN_@]|$)`)
+		if jid == ownPhone || jid == ownLID {
+			body, _ = a.removeWake(body, token)
+			called = true
+		} else if !seen[jid.String()] {
+			seen[jid.String()] = true
+			assignees = append(assignees, jid.String())
+			body = token.ReplaceAllString(body, "${1}[mentioned person]${2}")
+		}
+	}
+	if !called {
+		return group.Message{}, false
+	}
+	sender := info.Sender.ToNonAD()
+	chat := info.Chat.ToNonAD()
+	if personal {
+		preferred := info.SenderAlt.ToNonAD()
+		if chat.Server == types.DefaultUserServer && preferred.Server == types.HiddenUserServer && preferred.User != "" {
+			chat = preferred
+		}
+		sender = chat
+		assignees = nil
+	}
+	return group.Message{
+		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
+		Original: original, Body: strings.Trim(strings.TrimSpace(body), " ,.!?:;"), Assignees: assignees, Personal:personal,
+	}, true
+}
+
+func (a *Adapter) removeWake(body string, pattern *regexp.Regexp) (string, bool) {
+	match := pattern.FindStringSubmatchIndex(body)
+	if match == nil {
+		return body, false
+	}
+	return body[:match[3]] + body[match[4]:], true
+}
+
+func containsJID(jids []types.JID, a, b types.JID) bool {
+	for _, jid := range jids {
+		jid = jid.ToNonAD()
+		if jid == a || jid == b {
+			return true
+		}
+	}
+	return false
+}

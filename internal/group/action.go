@@ -19,6 +19,8 @@ const (
 	OneTimeReminder Kind = "one_time_reminder"
 	RemindersList Kind = "reminders"
 	Chat Kind = "chat"
+	Ask Kind = "ask"
+	OutsideScope Kind = "outside_scope"
 	CancelReminder Kind = "cancel_reminder"
 	Memory Kind = "memory"
 	Reschedule     Kind = "reschedule"
@@ -35,10 +37,11 @@ type Action struct {
 	MonthDay string
 	TimeOfDay string
 	Payment bool
+	Reply string
 }
 
 type Interpreter interface {
-	Interpret(ctx context.Context, text string, now time.Time, zone string) (Action, error)
+	Interpret(ctx context.Context, text string, now time.Time, zone string, history []string) (Action, error)
 }
 
 var (

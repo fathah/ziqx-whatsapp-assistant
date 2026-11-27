@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -20,18 +19,6 @@ func (s *Service) Reminders(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *Service) scope(args ...any) (string, []any) {
-	if len(s.Allowed) == 0 {
-		return "", args
-	}
-	var params []string
-	for channel := range s.Allowed {
-		params = append(params, "?")
-		args = append(args, channel)
-	}
-	return " AND channel IN (" + strings.Join(params, ",") + ")", args
-}
-
 func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	s.sends.Lock()
 	defer s.sends.Unlock()
@@ -40,11 +27,12 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	var id int64
 	var taskID sql.NullInt64
 	var attempts int
-	scope, args := s.scope(time.Now().Unix())
+	now := time.Now().Unix()
 	err := s.DB.QueryRowContext(ctx, `SELECT channel, id, task_id, title, message_id, attempts, annual_day, annual_time, timezone, assignees, payment
 		FROM reminders WHERE cancelled_at IS NULL AND retry_at<=?
-		AND (SELECT value FROM settings WHERE name='paused')=0`+scope+
-		` ORDER BY retry_at, channel, id LIMIT 1`, args...).Scan(&channel, &id, &taskID, &title, &messageID, &attempts, &day, &clock, &zone, &assigned, &payment)
+		AND (SELECT value FROM settings WHERE name='paused')=0
+		AND channel IN (SELECT jid FROM channels WHERE approved=1 AND present=1 AND personal=0)
+		ORDER BY retry_at, channel, id LIMIT 1`, now).Scan(&channel, &id, &taskID, &title, &messageID, &attempts, &day, &clock, &zone, &assigned, &payment)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -100,10 +88,11 @@ func (s *Service) sendReply(ctx context.Context) (bool, error) {
 	var seq int64
 	var attempts int
 	var channel, reply, messageID string
-	scope, args := s.scope(time.Now().Unix())
+	now := time.Now().Unix()
 	err := s.DB.QueryRowContext(ctx, `SELECT seq, channel, reply, reply_id, attempts FROM inbox
-		WHERE reply IS NOT NULL AND retry_at<=? AND (SELECT value FROM settings WHERE name='paused')=0`+
-		scope+` ORDER BY retry_at, seq LIMIT 1`, args...).Scan(&seq, &channel, &reply, &messageID, &attempts)
+		WHERE reply IS NOT NULL AND retry_at<=? AND (SELECT value FROM settings WHERE name='paused')=0
+		AND channel IN (SELECT jid FROM channels WHERE approved=1 AND present=1)
+		ORDER BY retry_at, seq LIMIT 1`, now).Scan(&seq, &channel, &reply, &messageID, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

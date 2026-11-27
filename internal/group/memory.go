@@ -35,3 +35,21 @@ func (s *Service) memory(ctx context.Context, tx *sql.Tx, channel, query string,
 	}
 	return "Group memory\n" + strings.Join(lines, "\n"), rows.Err()
 }
+
+func (s *Service) recentContext(ctx context.Context, channel string, before int64) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT substr(context_text, 1, 500) FROM inbox
+		WHERE channel=? AND seq<? AND context_text<>'' ORDER BY seq DESC LIMIT 8`, channel, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var history []string
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return nil, err
+		}
+		history = append(history, text)
+	}
+	return history, rows.Err()
+}
