@@ -71,7 +71,7 @@ func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) 
 		case "/text":
 			content, _ := json.Marshal(map[string]string{
 				"title": "Call a group member", "remind_at": "2026-11-28 16:00",
-				"query": "unrelated extraction", "month_day": "", "time_of_day": "", "missing_schedule": "",
+				"query": "unrelated extraction",
 			})
 			fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
 		default:
@@ -84,5 +84,43 @@ func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) 
 	if err != nil || action.Kind != group.CreateReminder || !slices.Equal(action.Recipients, []int{0}) ||
 		action.Query != "" || action.RemindAt != "2026-11-28 16:00" {
 		t.Fatalf("unexpected action: %+v %v", action, err)
+	}
+}
+
+func TestUncertainIntentUsesReplyOnly(t *testing.T) {
+	for _, tc := range []struct {
+		text, intent, answer string
+		confidence           float64
+	}{
+		{"Go learn and come back later", "create", "Haha, fair 😄", 0.31},
+		{"Which means anyone can fill it. Good job", "chat", "Thanks 😄", 0.41},
+		{"Remember Ziqxy can remember things too", "other", "", 0.90},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/jev" {
+					fmt.Fprintf(w, `{"answers":{"intent":{"type":"choice","choice":%q,"confidence":%f,"probabilities":{%q:0.92}}}}`, tc.intent, tc.confidence, tc.intent)
+					return
+				}
+				var req struct {
+					Messages       []chatMessage  `json:"messages"`
+					ResponseFormat map[string]any `json:"response_format"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 ||
+					!strings.Contains(req.Messages[1].Content, `"uncertain_intent":true`) ||
+					!strings.Contains(req.Messages[1].Content, "same group context") ||
+					!strings.Contains(req.Messages[0].Content, "Never claim that you took a task") {
+					t.Errorf("unexpected reply-only request: %+v (%v)", req, err)
+				}
+				content, _ := json.Marshal(map[string]string{"answer": tc.answer})
+				fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+			}))
+			defer server.Close()
+			c := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
+			got, err := c.Interpret(t.Context(), tc.text, time.Now(), "UTC", []string{"same group context"}, 0)
+			if err != nil || got.Kind != group.Chat || got.TaskID != 0 || got.Reply != tc.answer {
+				t.Fatalf("unexpected reply: %+v (%v)", got, err)
+			}
+		})
 	}
 }

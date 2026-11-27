@@ -25,6 +25,7 @@ func (s *Service) putReminder(ctx context.Context, tx *sql.Tx, channel string, i
 		INSERT INTO reminders (channel, id, task_id, title, due_at, annual_day, annual_time, timezone, assignees, payment, message_id, retry_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(channel, task_id) DO UPDATE SET due_at=excluded.due_at, title=excluded.title,
+			assignees=excluded.assignees, payment=excluded.payment,
 			message_id=excluded.message_id, retry_at=excluded.retry_at, cancelled_at=NULL, sent_at=NULL, attempts=0
 		RETURNING id`, channel, id, item.TaskID, item.Title, item.DueAt, item.AnnualDay, item.AnnualTime, s.Location.String(), item.Assignees, item.Payment, s.Sender.NewMessageID(), item.DueAt).Scan(&id)
 	return id, err

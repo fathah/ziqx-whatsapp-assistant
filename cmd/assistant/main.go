@@ -58,11 +58,6 @@ func run(ctx context.Context, log *slog.Logger) error {
 	}
 	defer lock.Close()
 
-	authDB, err := sqlite.Open(ctx, filepath.Join(cfg.dataDir, "auth.db"), auth.Schema)
-	if err != nil {
-		return fmt.Errorf("open verification database: %w", err)
-	}
-	defer authDB.Close()
 	adminDB, err := sqlite.Open(ctx, filepath.Join(cfg.dataDir, "admin.db"), admin.Schema)
 	if err != nil {
 		return fmt.Errorf("open admin database: %w", err)
@@ -77,12 +72,34 @@ func run(ctx context.Context, log *slog.Logger) error {
 	transport := wa.New(filepath.Join(cfg.dataDir, "whatsapp.db"), cfg.wakeWord, log)
 	assistant := &group.Service{DB: groupDB, AI: cfg.interpreter, Sender: transport,
 		Log: log, Location: cfg.location, WakeWord: cfg.wakeWord, VerificationPhone: cfg.authPhone}
-	verification := &auth.Service{DB: authDB, Log: log, APIToken: cfg.authAPIKey, Phone: cfg.authPhone,
-		PhoneID: cfg.phoneID, BusinessID: cfg.businessID, AppSecret: cfg.appSecret, WebhookToken: cfg.webhookToken,
-		Keyword: cfg.authKeyword}
 	panel := &admin.Service{DB: adminDB, Group: assistant, WhatsApp: transport, AuthEnabled: cfg.authEnabled,
 		Log: log, Password: cfg.adminPassword, Secure: !cfg.adminInsecure, Location: cfg.location,
 		ReminderCron: cfg.reminderCron, CleanupCron: cfg.cleanupCron}
+
+	type endpoint struct {
+		name string
+		http *http.Server
+	}
+	servers := []endpoint{{"admin", newServer(cfg.adminAddr, panel.Handler())}}
+	cleanup := panel.Cleanup
+	if cfg.authEnabled {
+		authDB, err := sqlite.Open(ctx, filepath.Join(cfg.dataDir, "auth.db"), auth.Schema)
+		if err != nil {
+			return fmt.Errorf("open verification database: %w", err)
+		}
+		defer authDB.Close()
+		verification := &auth.Service{DB: authDB, Log: log, APIToken: cfg.authAPIKey, Phone: cfg.authPhone,
+			PhoneID: cfg.phoneID, BusinessID: cfg.businessID, AppSecret: cfg.appSecret, WebhookToken: cfg.webhookToken,
+			Keyword: cfg.authKeyword}
+		api, webhook := http.NewServeMux(), http.NewServeMux()
+		verification.RegisterAPI(api)
+		verification.RegisterWebhook(webhook)
+		api.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		servers = append(servers, endpoint{"verification API", newServer(cfg.apiAddr, api)}, endpoint{"Meta webhook", newServer(cfg.webhookAddr, webhook)})
+		cleanup = func(ctx context.Context) error {
+			return errors.Join(panel.Cleanup(ctx), verification.Cleanup(ctx))
+		}
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -98,35 +115,23 @@ func run(ctx context.Context, log *slog.Logger) error {
 	}); err != nil {
 		return fmt.Errorf("REMINDER_CRON: %w", err)
 	}
+	if _, err := scheduler.AddFunc("* * * * *", func() {
+		jobCtx, done := context.WithTimeout(ctx, 30*time.Second)
+		defer done()
+		if err := assistant.FoodPolls(jobCtx, transport, time.Now()); err != nil && ctx.Err() == nil {
+			log.Warn("food poll job failed", "error", err)
+		}
+	}); err != nil {
+		return fmt.Errorf("schedule food polls: %w", err)
+	}
 	if _, err := scheduler.AddFunc(cfg.cleanupCron, func() {
 		jobCtx, done := context.WithTimeout(ctx, time.Minute)
 		defer done()
-		jobResult(ctx, panel, log, "Cleanup", errors.Join(verification.Cleanup(jobCtx), panel.Cleanup(jobCtx)))
+		jobResult(ctx, panel, log, "Cleanup", cleanup(jobCtx))
 	}); err != nil {
 		return fmt.Errorf("CLEANUP_CRON: %w", err)
 	}
 
-	api, webhook := http.NewServeMux(), http.NewServeMux()
-	if cfg.authEnabled {
-		verification.RegisterAPI(api)
-		verification.RegisterWebhook(webhook)
-	}
-	api.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		if !cfg.authEnabled {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
-
-	servers := []struct {
-		name string
-		http *http.Server
-	}{
-		{"admin", newServer(cfg.adminAddr, panel.Handler())},
-		{"verification API", newServer(cfg.apiAddr, api)},
-		{"Meta webhook", newServer(cfg.webhookAddr, webhook)},
-	}
 	listeners := make([]net.Listener, 0, len(servers))
 	for _, server := range servers {
 		listener, err := net.Listen("tcp", server.http.Addr)

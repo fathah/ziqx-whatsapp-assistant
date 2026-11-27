@@ -33,7 +33,12 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 	}
 	event.Message.ExtendedTextMessage.Text = proto.String("@88888888 what is EPF?")
 	event.Message.ExtendedTextMessage.ContextInfo.MentionedJID = []string{botLID.String()}
-	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "what is EPF" || len(message.Mentions) != 0 {
+	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "what is EPF?" || len(message.Mentions) != 0 {
 		t.Fatalf("native bot mention failed: %+v %v", message, ok)
+	}
+	event.Message.ExtendedTextMessage.Text = proto.String("@ziqxy change task #1 from @12345678 to [member 1]")
+	event.Message.ExtendedTextMessage.ContextInfo.MentionedJID = []string{"12345678@lid"}
+	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "change task #1 from [member 1] to a group member" || len(message.Mentions) != 1 {
+		t.Fatalf("typed marker became a native tag: %+v %v", message, ok)
 	}
 }

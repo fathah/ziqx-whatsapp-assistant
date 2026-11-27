@@ -28,7 +28,7 @@
         <h2>Assistant connection</h2>
         <p><span class="badge {{if eq .State "Connected"}}positive{{end}}">{{.State}}</span></p>
         {{if or (eq .State "Unpaired") (eq .State "Wrong account")}}
-          {{if eq .State "Wrong account"}}<p class="notice">Link the original assistant account. The verification number uses a separate connection.</p>{{else}}<p class="muted">Link the account used for group and private chats.</p>{{end}}
+          {{if eq .State "Wrong account"}}<p class="notice">Link the original assistant account.{{if .AuthEnabled}} The verification number uses a separate connection.{{end}}</p>{{else}}<p class="muted">Link the account used for group and private chats.</p>{{end}}
           <form action="/settings" method="post">
             <input type="hidden" name="csrf" value="{{.CSRF}}">
             <button class="primary" name="action" value="pair">Link WhatsApp</button>
@@ -50,10 +50,10 @@
         {{end}}
         {{if .Paused}}<p class="muted">Paused. Saved messages and reminders wait until resumed.</p>{{end}}
       </section>
-      <section class="panel">
+      {{if .AuthEnabled}}<section class="panel">
         <h2>Login verification</h2>
-        <p class="muted">{{if .AuthEnabled}}Uses the separate WhatsApp Cloud API number.{{else}}WhatsApp Cloud API credentials have not been configured.{{end}}</p>
-      </section>
+        <p class="muted">Uses the separate WhatsApp Cloud API number.</p>
+      </section>{{end}}
     </div>
     <section class="panel">
       <h2>Group approvals</h2>

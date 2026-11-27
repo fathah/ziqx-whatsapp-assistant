@@ -198,3 +198,48 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 		t.Fatalf("next yearly occurrence %v", next)
 	}
 }
+
+func TestReassignTaskWithNativeTagAndKeepReminder(t *testing.T) {
+	s, send, _ := testService(t)
+	s.AI = nil
+	ctx := t.Context()
+	const chat, other, person = "111@g.us", "222@g.us", "333@lid"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	addFoodPollTestGroup(t, s, other, "Directors", true)
+	due := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Minute)
+	for i, tc := range []struct {
+		channel, body, want string
+		mentions            []string
+	}{
+		{chat, "/task add Fill the container | " + due.Format("2006-01-02 15:04"), "added #1", nil},
+		{other, "/task add Same number, other group", "added #1", nil},
+		{chat, "Change #1 everyone to CEO", "Tag them here", nil},
+		{chat, "Change the task #1 from everyone to CEO", "Tag them here", nil},
+		{chat, "assign task to remove [member 1]", "Tag the person you want to assign it to", []string{person}},
+		{chat, "change task #1 to [member 1]", "task #1 is for the tagged folks", []string{person}},
+	} {
+		if err := s.Enqueue(ctx, Message{Channel: tc.channel, Sender: "444@lid", ID: fmt.Sprint(i), Body: tc.body, Time: time.Now(), Mentions: tc.mentions}); err != nil {
+			t.Fatal(err)
+		}
+		if more, err := s.process(ctx); err != nil || !more {
+			t.Fatalf("process %q: %v %v", tc.body, more, err)
+		}
+		if delivered, err := s.sendReply(ctx); err != nil || !delivered || !strings.Contains(send.sent[i].text, tc.want) {
+			t.Fatalf("reply to %q: %+v (%v)", tc.body, send.sent, err)
+		}
+	}
+	var count int
+	var crewOwner, otherOwner, reminderOwner string
+	var reminderDue int64
+	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM tasks`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("task count: %d (%v)", count, err)
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT t.assignees, r.assignees, r.due_at FROM tasks t JOIN reminders r
+		ON r.channel=t.channel AND r.task_id=t.id WHERE t.channel=? AND t.id=1`, chat).Scan(&crewOwner, &reminderOwner, &reminderDue); err != nil ||
+		crewOwner != encodeMentions([]string{person}) || reminderOwner != crewOwner || reminderDue != due.Unix() {
+		t.Fatalf("task owner %q, reminder owner %q, due %d (%v)", crewOwner, reminderOwner, reminderDue, err)
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT assignees FROM tasks WHERE channel=? AND id=1`, other).Scan(&otherOwner); err != nil || otherOwner != "[]" {
+		t.Fatalf("other group's task owner was changed: %q (%v)", otherOwner, err)
+	}
+}

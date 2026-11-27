@@ -1,27 +1,21 @@
 # Ziqxy WhatsApp Assistant
 
-Ziqxy is a single Go service for WhatsApp group tasks, private and group conversations, and phone verification. The assistant uses a linked WhatsApp account through [whatsmeow](https://github.com/tulir/whatsmeow). Production login uses a separate WhatsApp Business number and the official Cloud API webhook. It keeps working when the assistant account is unpaired or offline.
+Ziqxy is a single Go service for WhatsApp tasks, reminders, and conversations. The assistant uses a linked WhatsApp account through [whatsmeow](https://github.com/tulir/whatsmeow).
 
 ## Deploy with Docker Compose
 
 Pushing to the `release` branch builds a Linux AMD64 and ARM64 image and publishes it to `ghcr.io/fathah/ziqx-whatsapp-assistant` with the tags `latest` and `sha-<full-commit>`.
 
-1. Copy `.env.example` to `.env`, set `ADMIN_PASSWORD`, and configure the integrations you want. Use a dedicated assistant account for linking and a different number for production login.
+1. Copy `.env.example` to `.env`, set `ADMIN_PASSWORD`, and configure the AI providers you want to use.
 2. Wait for the first release workflow to finish. For a private package, sign in on the server with `docker login ghcr.io -u <github-username>` using a classic GitHub token with `read:packages` and access to the package. Run `docker compose up -d` and check `docker compose ps`.
 3. Serve the panel over HTTPS in your reverse proxy and forward it to `127.0.0.1:8080`. Open the panel, sign in, and use **Link WhatsApp** to scan the QR through **Settings → Linked devices** on the assistant account. For a local HTTP trial only, set `ADMIN_INSECURE_HTTP=true`. Admin sessions expire 30 minutes after login.
 4. Add the assistant account to a group. Use **Approve** in the panel before giving it commands. For a group the account already belongs to, send `@ziqxy` once to discover it, then approve it and send your request again. Pending groups receive no replies and their messages do not enter assistant memory.
 
 After a release publishes, run `docker compose up -d` again to pull the updated image. Set `ASSISTANT_IMAGE` in `.env` to a specific tag or digest to deploy a fixed version.
 
-| Host listener | Purpose |
-| --- | --- |
-| `127.0.0.1:8080` | Admin dashboard and process health |
-| `127.0.0.1:8081` | Private verification API for your backend |
-| `127.0.0.1:8082` | Meta webhook. Publish only `/webhooks/whatsapp` over HTTPS. |
+Compose publishes the dashboard and process health on `127.0.0.1:8080`. Set `ADMIN_PORT` to change the host port. For example, with `ADMIN_PORT=3044`, run `curl -f http://127.0.0.1:3044/healthz` on the server to check the dashboard. For browser access without a reverse proxy, run `ssh -N -L 3044:127.0.0.1:3044 user@server` from your computer and open `http://localhost:3044/`. For a permanent URL, forward HTTPS traffic to the host port or, if the reverse proxy runs in Docker, to container port `8080` over a private network.
 
-If the reverse proxy or your backend runs in Docker, route through a private Docker network to the corresponding container port. Keep each listener on its own upstream and route the verification API only to your trusted backend.
-
-The `assistant-data` volume holds the WhatsApp device session, assistant state, admin sessions, and verification state in separate SQLite databases. Use one service replica per volume. Back up the volume with SQLite-aware backups or while the service is stopped. Removing the volume deletes the paired session, groups, tasks, reminders, and memory.
+The `assistant-data` volume holds the WhatsApp device session, assistant state, and admin sessions in separate SQLite databases. Use one service replica per volume. Back up the volume with SQLite-aware backups or while the service is stopped. Removing the volume deletes the paired session, groups, tasks, reminders, and memory.
 
 ## Use the assistant
 
@@ -31,11 +25,18 @@ Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp men
 - `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. If the day or AM/PM is unclear, the assistant asks for it before scheduling.
 - Tasks and reminders are for everyone in the group by default. Jev uses native WhatsApp mentions to distinguish assignees and reminder recipients from people mentioned in context.
 - `BSNL WiFi is due, @Althaf @ziqxy` assigns the task to Althaf when his tag is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the group and asks if they paid it.
+- `@ziqxy change task #1 to @Althaf` reassigns the task and updates its pending reminder. Use a native WhatsApp tag or say `to everyone`.
 - `@ziqxy remind us about abc.com renewal every year on November 20th` schedules a yearly reminder. Calendar dates without a stated time for annual reminders use 9:00 AM. Yearly reminders keep their original timezone. A missed reminder is sent after reconnecting, and multiple missed yearly occurrences produce one catch-up.
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
 
-The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. Reactions, edits, and non-text messages do not trigger an assistant action. The stored assistant data is bound to the linked assistant account.
+The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. Reactions, edits, and non-text messages do not trigger assistant commands. The stored assistant data is bound to the linked assistant account.
+
+### ZIQX Crew food polls
+
+Approve the group named **ZIQX Crew** in the admin panel. The scheduler binds to its WhatsApp group ID when there is exactly one approved group with that name. At 9:00 AM it posts a native poll for the next day with Breakfast, Lunch, and Dinner. Members can select any combination. It skips Saturday posts for Sunday and Friday posts for the second and fourth Saturdays of each month.
+
+At 11:30 AM, the assistant sends one group reminder tagging current members who voted in any of its food polls from the previous four calendar days and have yet to vote today. The poll closes at noon. The bot posts the food date and weekday with separate Breakfast, Lunch, and Dinner totals from votes stamped before noon. All times use `TIMEZONE`, which defaults to Asia/Kolkata. Polls and votes persist across restarts. After reconnecting, the bot can post the poll before 11:30 AM, retry a reminder before noon, and post the totals later that day once WhatsApp has finished replaying missed messages.
 
 ### Explicit commands
 
@@ -54,15 +55,17 @@ Prefix these with the wake word. They work without AI keys.
 | `/task cancel-reminder ID` | Cancel a standalone reminder |
 | `/task memory [SEARCH]` | Retrieve saved text within this chat |
 
-Task and reminder IDs belong to the group. Dates use `TIMEZONE`, which defaults to `Asia/Kolkata`. One-time commands also support RFC3339 timestamps with explicit offsets. `REMINDER_CRON` checks for due reminders every minute by default. `CLEANUP_CRON` removes expired login challenges and admin sessions. Both are in-process schedules.
+Task and reminder IDs belong to the group. Dates use `TIMEZONE`, which defaults to `Asia/Kolkata`. One-time commands also support RFC3339 timestamps with explicit offsets. `REMINDER_CRON` checks for due reminders every minute by default. `CLEANUP_CRON` removes expired admin sessions and, when enabled, expired login challenges. Both are in-process schedules.
 
 ### AI providers
 
 Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.typesafe.ai/api/system-one). Jev produces typed choices for intent and payment classification. Set `TEXT_API_BASE_URL` to the base path before `/chat/completions`, plus `TEXT_API_MODEL` and the provider's API key if required. The text provider returns structured JSON for task fields and answers. Use `TEXT_API_JSON_MODE=json_object` if the endpoint supports JSON mode without JSON Schema. Group members’ text is sent only on an addressed request. The Go service controls which operations are available and validates every action before execution. Neither provider receives verification data or access to shell, SQL, or cron execution.
 
-## Integrate Ziqx Auth
+## Optional Ziqx Auth integration
 
-1. Fill in `AUTH_WHATSAPP_PHONE`, `META_PHONE_NUMBER_ID`, `META_WABA_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, and `AUTH_API_TOKEN` in `.env`. Use a separate random secret for each token. Register your HTTPS callback as `/webhooks/whatsapp` and subscribe the WABA to `messages`. The webhook validates Meta’s [request signature and subscription challenge](https://developers.facebook.com/docs/graph-api/webhooks/getting-started/). It verifies only events from the configured account and phone number.
+Login verification is off by default. It uses a separate WhatsApp Business number and keeps working when the assistant account is offline.
+
+1. Set `AUTH_ENABLED=true` in `.env`, then fill in `AUTH_WHATSAPP_PHONE`, `META_PHONE_NUMBER_ID`, `META_WABA_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, and `AUTH_API_TOKEN`. Use a separate random secret for each token. The verification API and webhook listen on loopback ports `8081` and `8082`. In Docker, set `AUTH_API_LISTEN=0.0.0.0:8081` and `WEBHOOK_LISTEN=0.0.0.0:8082` for access over a private Docker network. Add loopback-only Compose port mappings if the backend or reverse proxy runs directly on the host. Keep the verification API private and expose only `/webhooks/whatsapp` over HTTPS for Meta. Register that callback and subscribe the WABA to `messages`. The webhook validates Meta’s [request signature and subscription challenge](https://developers.facebook.com/docs/graph-api/webhooks/getting-started/) and accepts events for the configured account and number.
 2. Your auth backend calls `POST /v1/verifications` with an `Authorization: Bearer <AUTH_API_TOKEN>` header and a JSON body like `{"phone":"+919876543210"}`. The response contains a private challenge `id`, `whatsapp_url`, and `expires_at`.
 3. Store the challenge ID server-side against the browser session and expected account. Give the browser the URL. The user opens it and sends the prefilled `ZAUTH <one-time code>` themselves. To change the auth word, set `AUTH_KEYWORD` in `.env` and restart the service with the updated environment. Existing challenges keep the word they were issued with.
 4. The backend polls `GET /v1/verifications/{id}` with the bearer token. Once verified, call `POST /v1/verifications/{id}/consume` and compare the returned `phone` to the expected account before issuing a Ziqx Auth session. The success response contains `phone` and `verified_at`. Keep polling and the bearer token in your backend. Issue your own application session there.
@@ -71,4 +74,4 @@ Challenges expire after five minutes. The sender's webhook number must match the
 
 ## Develop locally
 
-Use Go 1.26 or later and a C compiler for SQLite. Run `go test ./...` and `go vet ./...`. For a local run, configure `.env` and start with `go run ./cmd/assistant` from the project directory. Exported environment variables take precedence over values in `.env`.
+Use Go 1.26 or later and a C compiler for SQLite. Run `sh scripts/go-with-whatsmeow.sh test ./...` and `go vet ./...`. For a local run, configure `.env` and start with `sh scripts/go-with-whatsmeow.sh run ./cmd/assistant` from the project directory. The wrapper applies the same timed-poll transport fix as the Docker build. Exported environment variables take precedence over values in `.env`.

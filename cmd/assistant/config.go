@@ -42,12 +42,8 @@ func loadConfig() (config, error) {
 	}
 	cfg := config{
 		dataDir: env("DATA_DIR", "./data"), wakeWord: env("WAKE_WORD", "@ziqxy"),
-		adminAddr: env("ADMIN_LISTEN", "127.0.0.1:8080"), apiAddr: env("AUTH_API_LISTEN", "127.0.0.1:8081"),
-		webhookAddr: env("WEBHOOK_LISTEN", "127.0.0.1:8082"), reminderCron: env("REMINDER_CRON", "* * * * *"),
+		adminAddr: env("ADMIN_LISTEN", "127.0.0.1:8080"), reminderCron: env("REMINDER_CRON", "* * * * *"),
 		cleanupCron: env("CLEANUP_CRON", "23 * * * *"), adminPassword: os.Getenv("ADMIN_PASSWORD"),
-		authAPIKey: env("AUTH_API_TOKEN", ""), authPhone: strings.TrimPrefix(env("AUTH_WHATSAPP_PHONE", ""), "+"),
-		phoneID: env("META_PHONE_NUMBER_ID", ""), businessID: env("META_WABA_ID", ""),
-		appSecret: env("META_APP_SECRET", ""), webhookToken: env("META_WEBHOOK_VERIFY_TOKEN", ""),
 	}
 	if strings.TrimSpace(cfg.adminPassword) == "" {
 		return cfg, errors.New("ADMIN_PASSWORD is required")
@@ -67,14 +63,27 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return cfg, fmt.Errorf("TIMEZONE: %w", err)
 	}
-	cfg.authKeyword, err = auth.NormalizeKeyword(env("AUTH_KEYWORD", "ZAUTH"))
+	cfg.authEnabled, err = boolEnv("AUTH_ENABLED")
 	if err != nil {
-		return cfg, fmt.Errorf("AUTH_KEYWORD: %w", err)
+		return cfg, err
 	}
-	cfg.authEnabled = cfg.authAPIKey != "" || cfg.authPhone != "" || cfg.phoneID != "" || cfg.businessID != "" || cfg.appSecret != "" || cfg.webhookToken != ""
-	if cfg.authEnabled && (len(cfg.authAPIKey) < 32 || !auth.ValidPhone(cfg.authPhone) || !digitsOnly.MatchString(cfg.phoneID) ||
-		!digitsOnly.MatchString(cfg.businessID) || cfg.appSecret == "" || cfg.webhookToken == "") {
-		return cfg, errors.New("verification needs AUTH_API_TOKEN (at least 32 characters), AUTH_WHATSAPP_PHONE, META_PHONE_NUMBER_ID, META_WABA_ID, META_APP_SECRET, and META_WEBHOOK_VERIFY_TOKEN")
+	if cfg.authEnabled {
+		cfg.apiAddr = env("AUTH_API_LISTEN", "127.0.0.1:8081")
+		cfg.webhookAddr = env("WEBHOOK_LISTEN", "127.0.0.1:8082")
+		cfg.authAPIKey = env("AUTH_API_TOKEN", "")
+		cfg.authPhone = strings.TrimPrefix(env("AUTH_WHATSAPP_PHONE", ""), "+")
+		cfg.phoneID = env("META_PHONE_NUMBER_ID", "")
+		cfg.businessID = env("META_WABA_ID", "")
+		cfg.appSecret = env("META_APP_SECRET", "")
+		cfg.webhookToken = env("META_WEBHOOK_VERIFY_TOKEN", "")
+		cfg.authKeyword, err = auth.NormalizeKeyword(env("AUTH_KEYWORD", "ZAUTH"))
+		if err != nil {
+			return cfg, fmt.Errorf("AUTH_KEYWORD: %w", err)
+		}
+		if len(cfg.authAPIKey) < 32 || !auth.ValidPhone(cfg.authPhone) || !digitsOnly.MatchString(cfg.phoneID) ||
+			!digitsOnly.MatchString(cfg.businessID) || cfg.appSecret == "" || cfg.webhookToken == "" {
+			return cfg, errors.New("verification needs AUTH_API_TOKEN (at least 32 characters), AUTH_WHATSAPP_PHONE, META_PHONE_NUMBER_ID, META_WABA_ID, META_APP_SECRET, and META_WEBHOOK_VERIFY_TOKEN")
+		}
 	}
 
 	jevKey := env("TYPESAFE_API_KEY", "")

@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
     id INTEGER PRIMARY KEY CHECK (id=1),
     phone TEXT NOT NULL
 );
-`
+` + foodPollSchema
 
 type Sender interface {
 	Ready() bool
@@ -219,10 +219,11 @@ func (s *Service) work(ctx context.Context, name string, next func(context.Conte
 }
 
 func (s *Service) interpret(ctx context.Context, body string, now time.Time, history []string, mentionCount int) (Action, string) {
+	if len(body) > 8000 {
+		return Action{}, ""
+	}
 	command, rest, _ := strings.Cut(strings.TrimSpace(body), " ")
 	switch {
-	case len(body) > 8000:
-		return Action{}, ""
 	case command == "":
 		return Action{}, "Hey! What can I help with?"
 	case strings.EqualFold(command, "help") && rest == "":
@@ -236,35 +237,52 @@ func (s *Service) interpret(ctx context.Context, body string, now time.Time, his
 			a.Recipients = append(a.Recipients, index)
 		}
 		return a, ""
-	case s.AI == nil:
-		return Action{}, "I need my AI connected before I can answer that."
-	default:
-		a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String(), history, mentionCount)
-		if err == nil && a.Kind == OutsideScope {
-			return Action{}, "I only know what's been shared with me in this chat."
-		}
-		if err == nil && (a.Kind == Chat || a.Kind == Ask) {
-			answer := strings.TrimSpace(a.Reply)
-			if answer == "" || len(answer) > 2000 {
-				answer = "Hey! What can I help with?"
-			}
-			return Action{}, answer
-		}
-		switch {
-		case errors.Is(err, ErrNoAction):
-			return Action{}, ""
-		case errors.Is(err, ErrTextProviderMissing):
-			return Action{}, "I need my text provider connected to help with that."
-		case errors.Is(err, ErrUnclear):
-			return Action{}, "I missed part of that. Could you say it another way?"
-		case err != nil:
-			if ctx.Err() == nil {
-				s.Log.Warn("task interpretation unavailable", "error", err)
-			}
-			return Action{}, "I’m having trouble reaching my AI right now. Try again in a bit?"
-		}
-		return a, ""
 	}
+	if action, reply := parseReassignment(body, mentionCount); action.Kind != "" || reply != "" {
+		return action, reply
+	}
+	if missingTaskOwner.MatchString(strings.Trim(strings.Join(strings.Fields(body), " "), " .!?")) {
+		return Action{}, "Who should take that task? Tag the person you want to assign it to."
+	}
+	if reply := casualReply(body); reply != "" {
+		return Action{}, reply
+	}
+	if s.AI == nil {
+		return Action{}, "I need my AI connected before I can answer that."
+	}
+	a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String(), history, mentionCount)
+	switch {
+	case errors.Is(err, ErrNoAction):
+		return Action{}, ""
+	case errors.Is(err, ErrTextProviderMissing):
+		return Action{}, "I need my text provider connected to help with that."
+	case err != nil:
+		if ctx.Err() == nil {
+			s.Log.Warn("task interpretation unavailable", "error", err)
+		}
+		return Action{}, "My AI hit a snag. Try again in a bit?"
+	case a.Kind == OutsideScope:
+		return Action{}, "I only know what's been shared with me in this chat."
+	case a.Kind == Chat || a.Kind == Ask:
+		answer := strings.TrimSpace(a.Reply)
+		if len(answer) > 2000 {
+			return Action{}, ""
+		}
+		return Action{}, answer
+	}
+	return a, ""
+}
+
+func casualReply(body string) string {
+	switch strings.ToLower(strings.Join(strings.Fields(strings.Trim(body, " .!?")), " ")) {
+	case "what's your name", "what’s your name", "what is your name", "whats your name", "whats ur name", "what's ur name":
+		return "I’m Ziqxy 👋"
+	case "hey", "hi", "hello":
+		return "Hey 👋"
+	case "thanks", "thank you", "good job", "nice work":
+		return "Thanks 😄"
+	}
+	return ""
 }
 
 func (s *Service) help() string {
@@ -316,7 +334,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		}
 		action, reminder, err = action.validate(now, s.Location)
 		if errors.Is(err, ErrUnclear) {
-			output = "I missed a detail there. Could you say it another way?"
+			output = "I couldn’t save that. Try it with a short title or the task number."
 		} else if err != nil {
 			output = err.Error()
 		}
@@ -394,6 +412,18 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		}
 		_, err = s.putReminder(ctx, tx, channel, item)
 		return fmt.Sprintf("Updated task #%d%s", a.TaskID, s.reminderText(reminder)), err
+	case Reassign:
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET assignees=? WHERE channel=? AND id=? AND completed_at IS NULL`, assignees, channel, a.TaskID)
+		if err != nil {
+			return "", err
+		}
+		count, err := result.RowsAffected()
+		if count == 0 || err != nil {
+			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE reminders SET assignees=? WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND sent_at IS NULL`,
+			assignees, channel, a.TaskID)
+		return fmt.Sprintf("Done, task #%d is for %s now.", a.TaskID, audience), err
 	case Complete:
 		result, err := tx.ExecContext(ctx, `UPDATE tasks SET completed_at=? WHERE channel=? AND id=? AND completed_at IS NULL`,
 			now, channel, a.TaskID)

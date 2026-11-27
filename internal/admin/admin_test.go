@@ -77,6 +77,9 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 	if strings.Contains(page.Body.String(), `name="keyword"`) {
 		t.Fatal("dashboard still shows the auth keyword editor")
 	}
+	if strings.Contains(page.Body.String(), "Login verification") {
+		t.Fatal("dashboard shows login verification while it is disabled")
+	}
 	form := url.Values{"action": {"pause"}}
 	if bad := request("POST", "/settings", form, cookie); bad.Code != http.StatusForbidden {
 		t.Fatalf("missing CSRF returned %d", bad.Code)

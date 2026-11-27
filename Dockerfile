@@ -5,7 +5,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/assistant ./cmd/assistant
+COPY scripts/go-with-whatsmeow.sh ./scripts/
+RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=1 sh scripts/go-with-whatsmeow.sh build -trimpath -ldflags="-s -w" -o /out/assistant ./cmd/assistant
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -15,8 +16,6 @@ RUN apt-get update \
 COPY --from=build /out/assistant /usr/local/bin/assistant
 USER 10001:10001
 ENV DATA_DIR=/var/lib/ziqxy \
-    ADMIN_LISTEN=0.0.0.0:8080 \
-    AUTH_API_LISTEN=0.0.0.0:8081 \
-    WEBHOOK_LISTEN=0.0.0.0:8082
-EXPOSE 8080 8081 8082
+    ADMIN_LISTEN=0.0.0.0:8080
+EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/assistant"]

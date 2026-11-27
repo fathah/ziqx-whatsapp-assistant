@@ -28,17 +28,20 @@ type Receiver interface {
 	Enqueue(context.Context, group.Message) error
 	ObserveGroup(context.Context, string, string, bool) error
 	BindAccount(context.Context, string) error
+	TracksFoodPoll(context.Context, string, string, time.Time) (bool, error)
+	RecordFoodPollVote(context.Context, group.FoodPollVote) error
 }
 
 type Adapter struct {
-	path     string
-	log      *slog.Logger
-	wakeWord *regexp.Regexp
-	client   atomic.Pointer[whatsmeow.Client]
-	mu       sync.Mutex
-	state    string
-	image    []byte
-	request  chan struct{}
+	path        string
+	log         *slog.Logger
+	wakeWord    *regexp.Regexp
+	client      atomic.Pointer[whatsmeow.Client]
+	syncPending atomic.Bool
+	mu          sync.Mutex
+	state       string
+	image       []byte
+	request     chan struct{}
 }
 
 func New(path, wakeWord string, log *slog.Logger) *Adapter {
@@ -200,7 +203,20 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
 		}
 		client.AddEventHandlerWithSuccessStatus(func(event any) bool {
 			switch e := event.(type) {
+			case *events.OfflineSyncPreview:
+				a.syncPending.Store(e.Messages > 0)
+			case *events.OfflineSyncCompleted:
+				a.syncPending.Store(false)
+			case *events.Disconnected:
+				a.syncPending.Store(true)
 			case *events.Message:
+				if e.Message.GetPollUpdateMessage() != nil {
+					if err := a.receiveFoodPollVote(ctx, client, receiver, e, ownPhone, ownLID); err != nil {
+						a.log.Warn("food poll vote could not be saved", "error", err)
+						return false
+					}
+					return true
+				}
 				message, ok := a.inbound(e, ownPhone, ownLID)
 				if !ok {
 					return true
@@ -239,6 +255,7 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
 			return true
 		})
 		a.setState("Connecting")
+		a.syncPending.Store(true)
 		a.client.Store(client)
 		err = client.ConnectContext(ctx)
 		reason := disconnect{"Disconnected", 15 * time.Second}
@@ -326,6 +343,8 @@ func mentionable(jid types.JID) bool {
 		jid.Server == types.HostedServer || jid.Server == types.HostedLIDServer)
 }
 
+var typedMentionMarker = regexp.MustCompile(`(?i)\[(?:member [0-9]+|mentioned person)\]`)
+
 func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (group.Message, bool) {
 	info := event.Info
 	personal := !info.IsGroup
@@ -341,7 +360,8 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	if strings.TrimSpace(original) == "" {
 		return group.Message{}, false
 	}
-	body, called := replaceMention(original, a.wakeWord, "")
+	// Only native WhatsApp tags may become actionable member markers.
+	body, called := replaceMention(typedMentionMarker.ReplaceAllString(original, "a group member"), a.wakeWord, "")
 	var mentions []string
 	seen := make(map[string]bool)
 	for _, raw := range extended.GetContextInfo().GetMentionedJID() {
@@ -356,8 +376,11 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 			called = true
 		} else if !seen[jid.String()] {
 			seen[jid.String()] = true
-			body, _ = replaceMention(body, token, group.MentionLabel(len(mentions)))
-			mentions = append(mentions, jid.String())
+			var tagged bool
+			body, tagged = replaceMention(body, token, group.MentionLabel(len(mentions)))
+			if tagged {
+				mentions = append(mentions, jid.String())
+			}
 		}
 	}
 	if !called {
@@ -375,7 +398,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
-		Original: original, Body: strings.Trim(strings.TrimSpace(body), " ,.!?:;"), Mentions: mentions, Personal: personal,
+		Original: original, Body: strings.TrimRight(strings.TrimLeft(strings.TrimSpace(body), " ,.!?:;"), " ,.!:;"), Mentions: mentions, Personal: personal,
 	}, true
 }
 

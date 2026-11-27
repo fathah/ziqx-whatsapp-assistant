@@ -24,6 +24,7 @@ const (
 	CancelReminder  Kind = "cancel_reminder"
 	Memory          Kind = "memory"
 	Reschedule      Kind = "reschedule"
+	Reassign        Kind = "reassign"
 	Complete        Kind = "complete"
 	List            Kind = "list"
 )
@@ -53,7 +54,69 @@ var (
 	ErrUnclear             = errors.New("unclear task request")
 	ErrTextProviderMissing = errors.New("text provider is not configured")
 	taskIDs                = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
+	reassignment           = regexp.MustCompile(`(?i)^(?:please\s+)?(reassign|assign|change|move)\s+(?:the\s+)?(?:task\s+)?#?([1-9][0-9]*)(?:\s+(.*))?$`)
+	memberTarget           = regexp.MustCompile(`^\[member ([1-9][0-9]*)\]`)
+	memberSeparator        = regexp.MustCompile(`^(?:\s*,\s*(?:and\s+)?|\s+and\s+)`)
+	missingTaskOwner       = regexp.MustCompile(`(?i)^(?:please\s+)?assign\s+(?:(?:a|the)\s+)?task\s+to\s+(?:remove|kick|notify|inform|call|message)\s+\[member [1-9][0-9]*\]$`)
 )
+
+const ReassignPrompt = "Who should take that task? Tag them here, or say “everyone.”"
+
+func parseReassignment(text string, mentionCount int) (Action, string) {
+	text = strings.ToLower(strings.Join(strings.Fields(text), " "))
+	parts := reassignment.FindStringSubmatch(strings.Trim(text, " .!?"))
+	if parts == nil {
+		return Action{}, ""
+	}
+	verb, details := parts[1], parts[3]
+	var previous string
+	target, hasTarget := strings.CutPrefix(details, "to ")
+	if !hasTarget {
+		previous, target, hasTarget = strings.Cut(details, " to ")
+		if hasTarget && previous != "everyone" && !strings.HasPrefix(previous, "from ") {
+			return Action{}, ""
+		}
+	}
+	id, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil {
+		return Action{}, "Which task number should I update?"
+	}
+	if target == "everyone" || target == "the whole group" {
+		return Action{Kind: Reassign, TaskID: id}, ""
+	}
+	if recipients, valid := taggedRecipients(target, mentionCount); valid {
+		return Action{Kind: Reassign, TaskID: id, Recipients: recipients}, ""
+	}
+	if verb == "reassign" || verb == "assign" || hasTarget && (target == "ceo" || target == "the ceo" ||
+		strings.HasPrefix(details, "everyone to ") || strings.HasPrefix(details, "from everyone to ") || strings.HasPrefix(target, "[member ")) {
+		return Action{}, ReassignPrompt
+	}
+	return Action{}, ""
+}
+
+func taggedRecipients(text string, count int) ([]int, bool) {
+	var recipients []int
+	for {
+		member := memberTarget.FindStringSubmatch(text)
+		if member == nil {
+			return nil, false
+		}
+		index, err := strconv.Atoi(member[1])
+		if err != nil || index > count {
+			return nil, false
+		}
+		recipients = append(recipients, index-1)
+		text = text[len(member[0]):]
+		if text == "" {
+			return recipients, true
+		}
+		separator := memberSeparator.FindString(text)
+		if separator == "" {
+			return nil, false
+		}
+		text = text[len(separator):]
+	}
+}
 
 func ExplicitTaskID(text string) (int64, bool) {
 	matches := taskIDs.FindAllStringSubmatch(text, 2)
@@ -123,10 +186,13 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 	a.Title = strings.Join(strings.Fields(a.Title), " ")
 	switch a.Kind {
 	case Create, CreateReminder, AnnualReminder, OneTimeReminder:
-		if len(a.Title) == 0 || len(a.Title) > 240 || a.TaskID != 0 {
+		if a.Title == "" {
+			return a, 0, errors.New("What should I put down for that?")
+		}
+		if len(a.Title) > 240 || a.TaskID != 0 {
 			return a, 0, ErrUnclear
 		}
-	case Reschedule, Complete, CancelReminder:
+	case Reschedule, Reassign, Complete, CancelReminder:
 		if a.TaskID <= 0 || a.Title != "" {
 			return a, 0, ErrUnclear
 		}
