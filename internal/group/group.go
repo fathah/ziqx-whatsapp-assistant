@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS channels (
     jid TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
     approved INTEGER NOT NULL DEFAULT 0,
+    approved_since INTEGER NOT NULL DEFAULT 0,
     present INTEGER NOT NULL DEFAULT 1,
     personal INTEGER NOT NULL DEFAULT 0,
     next_task INTEGER NOT NULL DEFAULT 1,
@@ -64,11 +65,13 @@ CREATE TABLE IF NOT EXISTS inbox (
     received_at INTEGER NOT NULL,
     processed_at INTEGER,
     reply TEXT,
+    answer_text TEXT,
     reply_id TEXT,
     retry_at INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
     UNIQUE (channel, sender, message_id)
 );
+CREATE INDEX IF NOT EXISTS inbox_context ON inbox (channel, seq);
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (seq) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_replies ON inbox (retry_at) WHERE reply IS NOT NULL;
 CREATE TABLE IF NOT EXISTS settings (
@@ -76,6 +79,10 @@ CREATE TABLE IF NOT EXISTS settings (
     value INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO settings (name, value) VALUES ('paused', 0);
+CREATE TABLE IF NOT EXISTS assistant_identity (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    phone TEXT NOT NULL
+);
 `
 
 type Sender interface {
@@ -85,35 +92,39 @@ type Sender interface {
 }
 
 type Service struct {
-	DB          *sql.DB
-	AI          Interpreter
-	Sender      Sender
-	Log         *slog.Logger
-	Location    *time.Location
-	WakeWord    string
-	sends       sync.Mutex
+	DB                *sql.DB
+	AI                Interpreter
+	Sender            Sender
+	Log               *slog.Logger
+	Location          *time.Location
+	WakeWord          string
+	VerificationPhone string
+	sends             sync.Mutex
 }
 
 type Message struct {
 	Channel, Sender, ID, Body, Original string
-	Time                      time.Time
-	Assignees []string
-	Personal bool
+	Time                                time.Time
+	Assignees                           []string
+	Personal                            bool
 }
 
 type Task struct {
-	Channel    string
-	ID         int64
-	Title      string
-	RemindAt   sql.NullInt64
-	SentAt     sql.NullInt64
+	Channel  string
+	ID       int64
+	Title    string
+	RemindAt sql.NullInt64
+	SentAt   sql.NullInt64
 }
 
 func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	now := time.Now()
-	if m.Channel == "" || m.ID == "" || m.Sender == ""  ||
-		m.Time.Before(now.Add(-24*time.Hour)) || m.Time.After(now.Add(2*time.Minute)) {
+	if m.Channel == "" || m.ID == "" || m.Sender == "" || m.Time.IsZero() || m.Time.After(now.Add(2*time.Minute)) {
 		return nil
+	}
+	var pending any = m.Body
+	if m.Time.Before(now.Add(-24 * time.Hour)) {
+		pending = nil
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -125,9 +136,9 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO inbox (channel, sender, message_id, body, memory, context_text, assignees, received_at)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM channels WHERE jid=? AND approved=1 AND present=1 AND personal=?)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM channels WHERE jid=? AND approved=1 AND present=1 AND personal=? AND approved_since<=?)
 		ON CONFLICT(channel, sender, message_id) DO NOTHING`,
-		m.Channel, m.Sender, m.ID, m.Body, m.Original, m.Body, encodeMentions(m.Assignees), m.Time.Unix(), m.Channel, m.Personal); err != nil {
+		m.Channel, m.Sender, m.ID, pending, m.Original, m.Body, encodeMentions(m.Assignees), m.Time.Unix(), m.Channel, m.Personal, m.Time.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -166,6 +177,20 @@ func (s *Service) TaskList(ctx context.Context) ([]Task, error) {
 }
 
 func (s *Service) Run(ctx context.Context) {
+	var workers sync.WaitGroup
+	workers.Go(func() { s.runWorker(ctx, "process chat requests", s.process) })
+	workers.Go(func() {
+		s.runWorker(ctx, "send chat replies", func(ctx context.Context) (bool, error) {
+			if !s.Sender.Ready() {
+				return false, nil
+			}
+			return s.sendReply(ctx)
+		})
+	})
+	workers.Wait()
+}
+
+func (s *Service) runWorker(ctx context.Context, name string, next func(context.Context) (bool, error)) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -173,10 +198,7 @@ func (s *Service) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			s.work(ctx, "process group commands", s.process)
-			if s.Sender.Ready() {
-				s.work(ctx, "send group replies", s.sendReply)
-			}
+			s.work(ctx, name, next)
 		}
 	}
 }
@@ -263,8 +285,8 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	now := time.Now()
 	action, output := s.interpret(ctx, body, time.Unix(received, 0), history)
+	now := time.Now()
 	var reminder int64
 	if personal && action.Kind != "" && action.Kind != Memory {
 		output = "I keep tasks and reminders in the group where they were added."
@@ -295,7 +317,8 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	var approved bool
-	err = tx.QueryRowContext(ctx, `SELECT approved AND present FROM channels WHERE jid=?`, channel).Scan(&approved)
+	err = tx.QueryRowContext(ctx, `SELECT approved AND present AND EXISTS (SELECT 1 FROM inbox WHERE seq=? AND body IS NOT NULL)
+		FROM channels WHERE jid=?`, seq, channel).Scan(&approved)
 	if err != nil || !approved {
 		return false, err
 	}
@@ -309,8 +332,8 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	if output != "" {
 		reply, replyID = output, s.Sender.NewMessageID()
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, reply_id=?, retry_at=? WHERE seq=?`,
-		now.Unix(), reply, replyID, now.Unix(), seq)
+	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, answer_text=?, reply_id=?, retry_at=? WHERE seq=?`,
+		now.Unix(), reply, reply, replyID, now.Unix(), seq)
 	if err != nil {
 		return false, err
 	}
@@ -327,11 +350,11 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO tasks (channel, id, title, assignees, payment) VALUES (?, ?, ?, ?, ?)`, channel, id, a.Title, assignees, a.Payment)
 		if err == nil && reminder > 0 {
-			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64:id,Valid:true}, Title:a.Title, DueAt:reminder, Assignees:assignees, Payment:a.Payment})
+			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64: id, Valid: true}, Title: a.Title, DueAt: reminder, Assignees: assignees, Payment: a.Payment})
 		}
 		return fmt.Sprintf("Got it, added #%d · %s%s", id, a.Title, s.reminderText(reminder)), err
 	case AnnualReminder, OneTimeReminder:
-		id, err := s.putReminder(ctx, tx, channel, Reminder{Title:a.Title, DueAt:reminder, AnnualDay:a.MonthDay, AnnualTime:a.TimeOfDay, Assignees:assignees, Payment:a.Payment})
+		id, err := s.putReminder(ctx, tx, channel, Reminder{Title: a.Title, DueAt: reminder, AnnualDay: a.MonthDay, AnnualTime: a.TimeOfDay, Assignees: assignees, Payment: a.Payment})
 		repeat := ""
 		if a.Kind == AnnualReminder {
 			repeat = " each year"
@@ -339,7 +362,7 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		return fmt.Sprintf("Yep, I'll remind you%s. #%d · %s · %s", repeat, id, a.Title,
 			time.Unix(reminder, 0).In(s.Location).Format("2006-01-02 15:04 MST")), err
 	case Reschedule:
-		item := Reminder{TaskID: sql.NullInt64{Int64:a.TaskID, Valid:true}, DueAt:reminder}
+		item := Reminder{TaskID: sql.NullInt64{Int64: a.TaskID, Valid: true}, DueAt: reminder}
 		err := tx.QueryRowContext(ctx, `SELECT title, assignees, payment FROM tasks WHERE channel=? AND id=? AND completed_at IS NULL`,
 			channel, a.TaskID).Scan(&item.Title, &item.Assignees, &item.Payment)
 		if errors.Is(err, sql.ErrNoRows) {

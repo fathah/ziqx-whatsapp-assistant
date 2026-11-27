@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard · Ziqxy</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body data-expires="{{.Expiry}}">
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">z.</span> Ziqxy</a>
+      <div class="session">
+        <span id="session-clock" class="muted"></span>
+        <form action="/logout" method="post">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <button>Sign out</button>
+        </form>
+      </div>
+    </div>
+  </header>
+  <main class="wrap dashboard">
+    <h1>Dashboard</h1>
+    {{if .Message}}<p class="notice" role="alert">{{.Message}}</p>{{end}}
+    <div class="summary">
+      <section class="panel">
+        <h2>Assistant connection</h2>
+        <p><span class="badge {{if eq .State "Connected"}}positive{{end}}">{{.State}}</span></p>
+        {{if or (eq .State "Unpaired") (eq .State "Wrong account")}}
+          {{if eq .State "Wrong account"}}<p class="notice">Link the original assistant account. The verification number uses a separate connection.</p>{{else}}<p class="muted">Link the account used for group and private chats.</p>{{end}}
+          <form action="/settings" method="post">
+            <input type="hidden" name="csrf" value="{{.CSRF}}">
+            <button class="primary" name="action" value="pair">Link WhatsApp</button>
+          </form>
+        {{else if eq .State "Pairing"}}
+          <p class="muted">Open WhatsApp → Linked devices → Link a device.</p>
+          <div id="pairing" aria-live="polite">
+            <p id="qr-status">Waiting for a pairing code…</p>
+            <img id="qr" alt="WhatsApp pairing QR code" width="216" height="216" hidden>
+            <a href="/">Check connection</a>
+          </div>
+        {{else}}
+          <p class="muted">Wake word <strong>{{.WakeWord}}</strong></p>
+          <form action="/settings" method="post">
+            <input type="hidden" name="csrf" value="{{.CSRF}}">
+            {{if .Paused}}<button class="primary" name="action" value="resume">Resume assistant</button>
+            {{else}}<button name="action" value="pause">Pause assistant</button>{{end}}
+          </form>
+        {{end}}
+        {{if .Paused}}<p class="muted">Paused. Saved messages and reminders wait until resumed.</p>{{end}}
+      </section>
+      <section class="panel">
+        <h2>Login verification</h2>
+        <p class="muted">{{if .AuthEnabled}}Uses the separate WhatsApp Cloud API number.{{else}}WhatsApp Cloud API credentials have not been configured.{{end}}</p>
+        <form action="/settings" method="post" class="setting-form">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <label for="keyword">Auth word</label>
+          <div class="inline-form">
+            <input id="keyword" name="keyword" value="{{.Keyword}}" maxlength="24" spellcheck="false" required>
+            <button name="action" value="keyword">Save</button>
+          </div>
+        </form>
+      </section>
+    </div>
+    <section class="panel">
+      <h2>Group approvals</h2>
+      {{if .Channels}}
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Group</th><th scope="col">Access</th><th scope="col">Action</th></tr></thead>
+        <tbody>{{range .Channels}}
+          <tr>
+            <td>{{if .Name}}<strong>{{.Name}}</strong><br>{{end}}<span class="secondary">{{.JID}}</span></td>
+            <td>{{if not .Present}}<span class="badge">Left group</span>{{else if .Approved}}<span class="badge positive">Approved</span>{{else}}<span class="badge pending">Pending</span>{{end}}</td>
+            <td>{{if .Present}}<form action="/settings" method="post">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="group" value="{{.JID}}">
+              {{if .Approved}}<button name="action" value="revoke">Revoke</button>
+              {{else}}<button class="primary" name="action" value="approve">Approve</button>{{end}}
+            </form>{{end}}</td>
+          </tr>
+        {{end}}</tbody>
+      </table></div>
+      {{else}}<p class="muted">No groups yet. Add Ziqxy to a group or mention {{.WakeWord}} in an existing group to make it appear here.</p>{{end}}
+    </section>
+    <section class="panel">
+      <h2>Upcoming reminders</h2>
+      {{if .Reminders}}
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Reminder</th><th scope="col">Group</th><th scope="col">Scheduled for</th><th scope="col">Repeats</th></tr></thead>
+        <tbody>{{range .Reminders}}
+          <tr><td><strong>{{.Title}}</strong><br><span class="secondary">{{if .TaskID.Valid}}Task #{{.TaskID.Int64}}{{else}}Reminder #{{.ID}}{{end}}</span></td><td>{{index $.Names .Channel}}</td><td>{{date .DueAt $.Location}}</td><td>{{if .AnnualDay}}Yearly{{else}}Once{{end}}</td></tr>
+        {{end}}</tbody>
+      </table></div>
+      {{else}}<p class="muted">Nothing is scheduled yet.</p>{{end}}
+    </section>
+    <section class="panel">
+      <h2>Open tasks</h2>
+      {{if .Tasks}}
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Task</th><th scope="col">Group</th><th scope="col">Reminder</th></tr></thead>
+        <tbody>{{range .Tasks}}
+          <tr><td><strong>{{.Title}}</strong><br><span class="secondary">#{{.ID}}</span></td><td>{{index $.Names .Channel}}</td><td>{{if .SentAt.Valid}}Sent{{else if .RemindAt.Valid}}{{date .RemindAt.Int64 $.Location}}{{else}}—{{end}}</td></tr>
+        {{end}}</tbody>
+      </table></div>
+      {{else}}<p class="muted">No open tasks.</p>{{end}}
+    </section>
+    <section class="panel">
+      <h2>Scheduled jobs</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Job</th><th scope="col">Cron schedule</th><th scope="col">Last run</th><th scope="col">Result</th></tr></thead>
+        <tbody>{{range .Jobs}}
+          <tr><td>{{.Name}}</td><td><code>{{.Spec}}</code></td><td>{{if .Last}}{{date .Last $.Location}}{{else}}—{{end}}</td><td>{{if .Outcome}}{{.Outcome}}{{else}}Waiting{{end}}</td></tr>
+        {{end}}</tbody>
+      </table></div>
+    </section>
+  </main>
+</body>
+</html>

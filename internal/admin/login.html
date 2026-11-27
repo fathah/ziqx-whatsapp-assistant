@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Ziqxy</title>
+  <link rel="stylesheet" href="/admin.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <span class="brand"><span class="brand-mark" aria-hidden="true">z.</span> Ziqxy</span>
+    <h1>Sign in</h1>
+    <p class="muted">Use the admin password to manage the bot.</p>
+    {{if .}}<p class="notice" role="alert">{{.}}</p>{{end}}
+    <form action="/login" method="post">
+      <label for="password">Admin password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>

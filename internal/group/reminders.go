@@ -11,8 +11,8 @@ type Reminder struct {
 	Channel, Title, AnnualDay, AnnualTime string
 	ID, DueAt                             int64
 	TaskID                                sql.NullInt64
-	Assignees string
-	Payment bool
+	Assignees                             string
+	Payment                               bool
 }
 
 func (s *Service) putReminder(ctx context.Context, tx *sql.Tx, channel string, item Reminder) (int64, error) {

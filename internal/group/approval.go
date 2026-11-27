@@ -2,7 +2,9 @@ package group
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"time"
 )
 
 var ErrUnknownGroup = errors.New("group is unavailable")
@@ -13,11 +15,43 @@ type Channel struct {
 }
 
 func (s *Service) ObserveGroup(ctx context.Context, jid, name string, present bool) error {
-	_, err := s.DB.ExecContext(ctx, `
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO channels (jid, name, present) VALUES (?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET name=COALESCE(NULLIF(excluded.name,''),channels.name), present=excluded.present,
 			approved=CASE WHEN excluded.present=0 THEN 0 ELSE channels.approved END`, jid, name, present)
-	return err
+	if err != nil {
+		return err
+	}
+	if !present {
+		if err := clearPending(ctx, tx, jid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+var ErrWrongAccount = errors.New("the linked account does not match the assistant account")
+
+func (s *Service) BindAccount(ctx context.Context, phone string) error {
+	if phone == "" || phone == s.VerificationPhone {
+		return ErrWrongAccount
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO assistant_identity (id,phone) VALUES (1,?)`, phone); err != nil {
+		return err
+	}
+	var existing string
+	if err := s.DB.QueryRowContext(ctx, `SELECT phone FROM assistant_identity WHERE id=1`).Scan(&existing); err != nil {
+		return err
+	}
+	if existing != phone {
+		return ErrWrongAccount
+	}
+	return nil
 }
 
 func (s *Service) Channels(ctx context.Context) ([]Channel, error) {
@@ -45,7 +79,8 @@ func (s *Service) SetApproval(ctx context.Context, jid string, approved bool) er
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE channels SET approved=? WHERE jid=? AND personal=0 AND (present=1 OR ?=0)`, approved, jid, approved)
+	result, err := tx.ExecContext(ctx, `UPDATE channels SET approved=?, approved_since=CASE WHEN approved=0 AND ? THEN ? ELSE approved_since END
+		WHERE jid=? AND personal=0 AND (present=1 OR ?=0)`, approved, approved, time.Now().Unix(), jid, approved)
 	if err != nil {
 		return err
 	}
@@ -57,11 +92,15 @@ func (s *Service) SetApproval(ctx context.Context, jid string, approved bool) er
 		return ErrUnknownGroup
 	}
 	if !approved {
-		_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, reply=NULL, retry_at=NULL
-			WHERE channel=? AND (body IS NOT NULL OR reply IS NOT NULL)`, jid)
-		if err != nil {
+		if err := clearPending(ctx, tx, jid); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func clearPending(ctx context.Context, tx *sql.Tx, jid string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, reply=NULL, retry_at=NULL
+		WHERE channel=? AND (body IS NOT NULL OR reply IS NOT NULL)`, jid)
+	return err
 }

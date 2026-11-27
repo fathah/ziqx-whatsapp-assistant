@@ -27,6 +27,7 @@ import (
 type Receiver interface {
 	Enqueue(context.Context, group.Message) error
 	ObserveGroup(context.Context, string, string, bool) error
+	BindAccount(context.Context, string) error
 }
 
 type Adapter struct {
@@ -41,7 +42,7 @@ type Adapter struct {
 }
 
 func New(path, wakeWord string, log *slog.Logger) *Adapter {
-	pattern := `(?i)(^|[^\pL\pN_@])` + regexp.QuoteMeta(wakeWord) + `([^\pL\pN_@]|$)`
+	pattern := `(?i)(^|[^\pL\pN_@-])` + regexp.QuoteMeta(wakeWord) + `([^\pL\pN_@-]|$)`
 	return &Adapter{path: path, log: log, wakeWord: regexp.MustCompile(pattern), state: "Starting", request: make(chan struct{}, 1)}
 }
 
@@ -57,7 +58,7 @@ func (a *Adapter) State() string {
 func (a *Adapter) RequestPair() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.state != "Unpaired" {
+	if a.state != "Unpaired" && a.state != "Wrong account" {
 		return false
 	}
 	a.state = "Pairing"
@@ -112,13 +113,13 @@ func (a *Adapter) Send(ctx context.Context, channel, id, text string, mentions [
 			tags = append(tags, "@"+jid.User)
 		}
 		message = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text: proto.String(strings.Join(tags, " ") + " " + text),
+			Text:        proto.String(strings.Join(tags, " ") + " " + text),
 			ContextInfo: &waE2E.ContextInfo{MentionedJID: mentions},
 		}}
 	}
 	_, err = client.SendMessage(ctx, jid, message, whatsmeow.SendRequestExtra{ID: id, Timeout: 10 * time.Second})
 	if err != nil {
-		return errors.New("WhatsApp did not confirm the group message")
+		return errors.New("WhatsApp did not confirm the chat message")
 	}
 	return nil
 }
@@ -168,7 +169,35 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
 			}
 			continue
 		}
-		terminal := make(chan struct{}, 1)
+		if err := receiver.BindAccount(ctx, ownPhone.User); err != nil {
+			if !errors.Is(err, group.ErrWrongAccount) {
+				return err
+			}
+			a.setState("Wrong account")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-a.request:
+				if err := device.Delete(ctx); err != nil {
+					return err
+				}
+				if err := a.pair(ctx, whatsmeow.NewClient(container.NewDevice(), nil)); err != nil && ctx.Err() == nil {
+					a.log.Warn("group WhatsApp pairing did not finish", "error", err)
+				}
+				continue
+			}
+		}
+		type disconnect struct {
+			state string
+			delay time.Duration
+		}
+		terminal := make(chan disconnect, 1)
+		signalStop := func(reason disconnect) {
+			select {
+			case terminal <- reason:
+			default:
+			}
+		}
 		client.AddEventHandlerWithSuccessStatus(func(event any) bool {
 			switch e := event.(type) {
 			case *events.Message:
@@ -196,21 +225,27 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
 						return false
 					}
 				}
-			case *events.LoggedOut, *events.StreamReplaced, *events.ClientOutdated, *events.ConnectFailure, *events.TempBan:
-				select {
-				case terminal <- struct{}{}:
-				default:
-				}
+			case *events.LoggedOut:
+				signalStop(disconnect{"Disconnected", 2 * time.Second})
+			case *events.StreamReplaced:
+				signalStop(disconnect{"Session replaced", 0})
+			case *events.ClientOutdated:
+				signalStop(disconnect{"Update required", 0})
+			case *events.TemporaryBan:
+				signalStop(disconnect{"Temporarily restricted", max(e.Expire, time.Minute)})
+			case *events.ConnectFailure:
+				signalStop(disconnect{"Disconnected", 30 * time.Second})
 			}
 			return true
 		})
 		a.setState("Connecting")
 		a.client.Store(client)
 		err = client.ConnectContext(ctx)
+		reason := disconnect{"Disconnected", 15 * time.Second}
 		if err == nil {
 			a.setState("Disconnected")
 			select {
-			case <-terminal:
+			case reason = <-terminal:
 			case <-ctx.Done():
 			}
 		}
@@ -220,8 +255,12 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
 			if err != nil {
 				a.log.Warn("group WhatsApp connection failed; will retry")
 			}
-			a.setState("Disconnected")
-			if !wait(ctx, 15*time.Second) {
+			a.setState(reason.state)
+			if reason.delay == 0 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if !wait(ctx, reason.delay) {
 				return ctx.Err()
 			}
 		}
@@ -242,7 +281,17 @@ func (a *Adapter) pair(ctx context.Context, client *whatsmeow.Client) error {
 	if err := client.ConnectContext(ctx); err != nil {
 		return errors.New("could not start the WhatsApp pairing connection")
 	}
-	for item := range channel {
+	for {
+		var item whatsmeow.QRChannelItem
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result, ok := <-channel:
+			if !ok {
+				return errors.New("pairing expired")
+			}
+			item = result
+		}
 		switch item.Event {
 		case whatsmeow.QRChannelEventCode:
 			code, err := qr.Encode(item.Code, qr.M)
@@ -259,7 +308,6 @@ func (a *Adapter) pair(ctx context.Context, client *whatsmeow.Client) error {
 			return errors.New("WhatsApp did not accept the pairing attempt")
 		}
 	}
-	return errors.New("pairing expired")
 }
 
 func wait(ctx context.Context, delay time.Duration) bool {
@@ -281,7 +329,7 @@ func mentionable(jid types.JID) bool {
 func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (group.Message, bool) {
 	info := event.Info
 	personal := !info.IsGroup
-	if info.IsFromMe || event.IsEdit || personal && (!mentionable(info.Chat) || !mentionable(info.Sender)) ||
+	if info.IsFromMe || event.IsEdit || personal && (!mentionable(info.Chat) || !mentionable(info.Sender) || info.Chat.ToNonAD() != info.Sender.ToNonAD()) ||
 		!personal && info.Chat.Server != types.GroupServer {
 		return group.Message{}, false
 	}
@@ -293,7 +341,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	if strings.TrimSpace(original) == "" {
 		return group.Message{}, false
 	}
-	body, called := a.removeWake(original, a.wakeWord)
+	body, called := removeWake(original, a.wakeWord)
 	var assignees []string
 	seen := make(map[string]bool)
 	for _, raw := range extended.GetContextInfo().GetMentionedJID() {
@@ -304,7 +352,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		jid = jid.ToNonAD()
 		token := regexp.MustCompile(`(^|[^\pL\pN_@])@` + regexp.QuoteMeta(jid.User) + `([^\pL\pN_@]|$)`)
 		if jid == ownPhone || jid == ownLID {
-			body, _ = a.removeWake(body, token)
+			body, _ = removeWake(body, token)
 			called = true
 		} else if !seen[jid.String()] {
 			seen[jid.String()] = true
@@ -327,16 +375,20 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
-		Original: original, Body: strings.Trim(strings.TrimSpace(body), " ,.!?:;"), Assignees: assignees, Personal:personal,
+		Original: original, Body: strings.Trim(strings.TrimSpace(body), " ,.!?:;"), Assignees: assignees, Personal: personal,
 	}, true
 }
 
-func (a *Adapter) removeWake(body string, pattern *regexp.Regexp) (string, bool) {
-	match := pattern.FindStringSubmatchIndex(body)
-	if match == nil {
-		return body, false
+func removeWake(body string, pattern *regexp.Regexp) (string, bool) {
+	found := false
+	for {
+		match := pattern.FindStringSubmatchIndex(body)
+		if match == nil {
+			return body, found
+		}
+		body = body[:match[3]] + body[match[4]:]
+		found = true
 	}
-	return body[:match[3]] + body[match[4]:], true
 }
 
 func containsJID(jids []types.JID, a, b types.JID) bool {

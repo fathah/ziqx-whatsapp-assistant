@@ -1,0 +1,166 @@
+package group
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"ziqx/whatsapp-assistant/internal/sqlite"
+)
+
+type sentMessage struct {
+	chat, id, text string
+	mentions       []string
+}
+
+type fakeSender struct {
+	sent []sentMessage
+	ids  int
+}
+
+func (f *fakeSender) Ready() bool { return true }
+
+func (f *fakeSender) NewMessageID() string {
+	f.ids++
+	return fmt.Sprintf("message-%d", f.ids)
+}
+
+func (f *fakeSender) Send(_ context.Context, chat, id, text string, mentions []string) error {
+	f.sent = append(f.sent, sentMessage{chat, id, text, mentions})
+	return nil
+}
+
+type fakeAI struct {
+	sentHistory [][]string
+}
+
+func (f *fakeAI) Interpret(_ context.Context, text string, _ time.Time, _ string, history []string) (Action, error) {
+	f.sentHistory = append(f.sentHistory, history)
+	if strings.Contains(text, "BSNL") {
+		return Action{Kind: Create, Title: "Pay BSNL WiFi", Payment: true}, nil
+	}
+	return Action{Kind: Ask, Reply: "Yep, I can help."}, nil
+}
+
+func testService(t *testing.T) (*Service, *fakeSender, *fakeAI) {
+	t.Helper()
+	db, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "assistant.db"), Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	send, model := &fakeSender{}, &fakeAI{}
+	return &Service{DB: db, AI: model, Sender: send, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Location: time.UTC, WakeWord: "@ziqxy"}, send, model
+}
+
+func TestApprovalAndHistoryAreScopedToOneChat(t *testing.T) {
+	s, send, model := testService(t)
+	ctx := t.Context()
+	const first, second, direct = "111@g.us", "222@g.us", "100@lid"
+	add := func(channel, id, text string, personal bool) {
+		t.Helper()
+		if err := s.Enqueue(ctx, Message{Channel: channel, Sender: "100@lid", ID: id, Body: text,
+			Original: "@ziqxy " + text, Time: time.Now(), Personal: personal}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(first, "pending", "pending-only secret", false)
+	if more, err := s.process(ctx); err != nil || more {
+		t.Fatalf("pending group accepted input: %v %v", more, err)
+	}
+	for _, channel := range []string{second, first} {
+		if err := s.ObserveGroup(ctx, channel, channel, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetApproval(ctx, channel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(first, "group-first", "DIRECTORS-SECRET", false)
+	add(second, "group-second", "SECOND-GROUP-ONLY", false)
+	add(direct, "private-first", "PRIVATE-ONLY", true)
+	add(first, "group-followup", "Followup question", false)
+	add(direct, "private-followup", "Followup in private", true)
+	add(second, "memory", "/task memory SECRET", false)
+	add(first, "memory", "/task memory SECRET", false)
+	add(direct, "memory", "/task memory SECRET", true)
+	for range 8 {
+		if more, err := s.process(ctx); err != nil || !more {
+			t.Fatalf("process: %v %v", more, err)
+		}
+	}
+	if got := fmt.Sprint(model.sentHistory); !strings.Contains(got, "DIRECTORS-SECRET") || !strings.Contains(got, "PRIVATE-ONLY") {
+		t.Fatalf("same chat history missing: %s", got)
+	}
+	if got := fmt.Sprint(model.sentHistory[4]); strings.Contains(got, "DIRECTORS-SECRET") || !strings.Contains(got, "PRIVATE-ONLY") {
+		t.Fatalf("private AI context mixed chats: %s", got)
+	}
+	if got := fmt.Sprint(model.sentHistory[3]); strings.Contains(got, "PRIVATE-ONLY") || strings.Contains(got, "pending-only") {
+		t.Fatalf("group AI context mixed chats: %s", got)
+	}
+	for range 8 {
+		if more, err := s.sendReply(ctx); err != nil || !more {
+			t.Fatalf("reply: %v %v", more, err)
+		}
+	}
+	if !strings.Contains(send.sent[6].text, "DIRECTORS-SECRET") || strings.Contains(send.sent[5].text, "DIRECTORS") ||
+		strings.Contains(send.sent[7].text, "DIRECTORS") {
+		t.Fatalf("memory replies mixed chats: %+v", send.sent)
+	}
+}
+
+func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat, assignee = "111@g.us", "555@lid"
+	if err := s.ObserveGroup(ctx, chat, "Directors", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApproval(ctx, chat, true); err != nil {
+		t.Fatal(err)
+	}
+	messages := []Message{
+		{Channel: chat, Sender: "111@lid", ID: "first", Body: "/task annual 11-20 | abc.com renewal", Time: time.Now()},
+		{Channel: chat, Sender: "111@lid", ID: "second", Body: "BSNL WiFi is due, [mentioned person]", Time: time.Now(), Assignees: []string{assignee}},
+	}
+	for _, m := range messages {
+		if err := s.Enqueue(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Enqueue(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if more, err := s.process(ctx); err != nil || !more {
+			t.Fatalf("process: %v %v", more, err)
+		}
+	}
+	if more, err := s.process(ctx); err != nil || more {
+		t.Fatalf("duplicate event processed: %v %v", more, err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE reminders SET due_at=1, retry_at=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reminders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(send.sent) != 2 || send.sent[1].chat != chat || !strings.Contains(send.sent[1].text, "did you pay") ||
+		len(send.sent[1].mentions) != 1 || send.sent[1].mentions[0] != assignee {
+		t.Fatalf("unexpected deliveries: %+v", send.sent)
+	}
+	remaining, err := s.ReminderList(ctx)
+	if err != nil || len(remaining) != 1 {
+		t.Fatalf("upcoming reminders: %+v, %v", remaining, err)
+	}
+	next := time.Unix(remaining[0].DueAt, 0).UTC()
+	if next.Format("01-02 15:04") != "11-20 09:00" || !next.After(time.Now()) {
+		t.Fatalf("next yearly occurrence %v", next)
+	}
+}

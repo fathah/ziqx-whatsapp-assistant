@@ -13,31 +13,31 @@ import (
 type Kind string
 
 const (
-	Create         Kind = "create"
-	CreateReminder Kind = "create_reminder"
-	AnnualReminder Kind = "annual_reminder"
+	Create          Kind = "create"
+	CreateReminder  Kind = "create_reminder"
+	AnnualReminder  Kind = "annual_reminder"
 	OneTimeReminder Kind = "one_time_reminder"
-	RemindersList Kind = "reminders"
-	Chat Kind = "chat"
-	Ask Kind = "ask"
-	OutsideScope Kind = "outside_scope"
-	CancelReminder Kind = "cancel_reminder"
-	Memory Kind = "memory"
-	Reschedule     Kind = "reschedule"
-	Complete       Kind = "complete"
-	List           Kind = "list"
+	RemindersList   Kind = "reminders"
+	Chat            Kind = "chat"
+	Ask             Kind = "ask"
+	OutsideScope    Kind = "outside_scope"
+	CancelReminder  Kind = "cancel_reminder"
+	Memory          Kind = "memory"
+	Reschedule      Kind = "reschedule"
+	Complete        Kind = "complete"
+	List            Kind = "list"
 )
 
 type Action struct {
-	Kind     Kind
-	Title    string
-	TaskID   int64
-	RemindAt string
-	Query string
-	MonthDay string
+	Kind      Kind
+	Title     string
+	TaskID    int64
+	RemindAt  string
+	Query     string
+	MonthDay  string
 	TimeOfDay string
-	Payment bool
-	Reply string
+	Payment   bool
+	Reply     string
 }
 
 type Interpreter interface {
@@ -46,8 +46,8 @@ type Interpreter interface {
 
 var (
 	ErrNoAction = errors.New("no task action")
-	ErrUnclear = errors.New("unclear task request")
-	taskIDs    = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
+	ErrUnclear  = errors.New("unclear task request")
+	taskIDs     = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
 )
 
 func ExplicitTaskID(text string) (int64, bool) {

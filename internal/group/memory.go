@@ -37,7 +37,7 @@ func (s *Service) memory(ctx context.Context, tx *sql.Tx, channel, query string,
 }
 
 func (s *Service) recentContext(ctx context.Context, channel string, before int64) ([]string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT substr(context_text, 1, 500) FROM inbox
+	rows, err := s.DB.QueryContext(ctx, `SELECT substr(context_text, 1, 500), COALESCE(substr(answer_text,1,500),'') FROM inbox
 		WHERE channel=? AND seq<? AND context_text<>'' ORDER BY seq DESC LIMIT 8`, channel, before)
 	if err != nil {
 		return nil, err
@@ -45,9 +45,12 @@ func (s *Service) recentContext(ctx context.Context, channel string, before int6
 	defer rows.Close()
 	var history []string
 	for rows.Next() {
-		var text string
-		if err := rows.Scan(&text); err != nil {
+		var text, answer string
+		if err := rows.Scan(&text, &answer); err != nil {
 			return nil, err
+		}
+		if answer != "" {
+			text += "\nAssistant replied: " + answer
 		}
 		history = append(history, text)
 	}

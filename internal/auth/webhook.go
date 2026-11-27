@@ -96,7 +96,7 @@ func (s *Service) accept(r *http.Request, message incomingMessage) error {
 		return nil
 	}
 	text := strings.Fields(message.Text.Body)
-	if len(text) != 2 || !strings.EqualFold(text[0], "verify") || len(text[1]) != 32 {
+	if len(text) != 2 || !keywordPattern.MatchString(strings.ToUpper(text[0])) || len(text[1]) != 32 {
 		return nil
 	}
 	if decoded, err := base64.RawURLEncoding.Strict().DecodeString(text[1]); err != nil || len(decoded) != 24 {
@@ -110,7 +110,7 @@ func (s *Service) accept(r *http.Request, message incomingMessage) error {
 	digest := sha256.Sum256([]byte(text[1]))
 	_, err = s.DB.ExecContext(r.Context(), `
 		UPDATE verifications SET verified_at=?
-		WHERE code_hash=? AND phone=? AND verified_at IS NULL AND consumed_at IS NULL
-		  AND created_at<=? AND expires_at>? AND expires_at>?`, now, digest[:], message.From, sent, now, sent)
+		WHERE code_hash=? AND phone=? AND keyword=? AND verified_at IS NULL AND consumed_at IS NULL
+		  AND created_at<=? AND expires_at>? AND expires_at>?`, now, digest[:], message.From, text[0], sent, now, sent)
 	return err
 }
