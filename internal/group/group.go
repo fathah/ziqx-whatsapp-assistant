@@ -1,0 +1,410 @@
+package group
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+)
+
+const Schema = `
+CREATE TABLE IF NOT EXISTS channels (
+    jid TEXT PRIMARY KEY,
+    next_task INTEGER NOT NULL DEFAULT 1,
+    next_reminder INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    channel TEXT NOT NULL REFERENCES channels(jid),
+    id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    completed_at INTEGER,
+    assignees TEXT NOT NULL,
+    payment INTEGER NOT NULL,
+    PRIMARY KEY (channel, id)
+);
+CREATE TABLE IF NOT EXISTS reminders (
+    channel TEXT NOT NULL REFERENCES channels(jid),
+    id INTEGER NOT NULL,
+    task_id INTEGER,
+    title TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    annual_day TEXT NOT NULL DEFAULT '',
+    annual_time TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL,
+    assignees TEXT NOT NULL,
+    payment INTEGER NOT NULL,
+    sent_at INTEGER,
+    cancelled_at INTEGER,
+    message_id TEXT NOT NULL,
+    retry_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (channel, id),
+    UNIQUE (channel, task_id),
+    FOREIGN KEY (channel, task_id) REFERENCES tasks(channel, id)
+);
+CREATE INDEX IF NOT EXISTS reminders_due ON reminders (retry_at) WHERE cancelled_at IS NULL;
+CREATE TABLE IF NOT EXISTS inbox (
+    seq INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL REFERENCES channels(jid),
+    sender TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    body TEXT,
+    memory TEXT NOT NULL,
+    assignees TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    processed_at INTEGER,
+    reply TEXT,
+    reply_id TEXT,
+    retry_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (channel, sender, message_id)
+);
+CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (seq) WHERE body IS NOT NULL;
+CREATE INDEX IF NOT EXISTS inbox_replies ON inbox (retry_at) WHERE reply IS NOT NULL;
+CREATE TABLE IF NOT EXISTS settings (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO settings (name, value) VALUES ('paused', 0);
+`
+
+type Sender interface {
+	Ready() bool
+	NewMessageID() string
+	Send(ctx context.Context, channel, id, text string, mentions []string) error
+}
+
+type Service struct {
+	DB          *sql.DB
+	AI          Interpreter
+	Sender      Sender
+	Log         *slog.Logger
+	Location    *time.Location
+	WakeWord    string
+	Allowed     map[string]bool
+	sends       sync.Mutex
+}
+
+type Message struct {
+	Channel, Sender, ID, Body, Original string
+	Time                      time.Time
+	Assignees []string
+}
+
+type Task struct {
+	Channel    string
+	ID         int64
+	Title      string
+	RemindAt   sql.NullInt64
+	SentAt     sql.NullInt64
+}
+
+func (s *Service) permits(channel string) bool {
+	return len(s.Allowed) == 0 || s.Allowed[channel]
+}
+
+func (s *Service) Enqueue(ctx context.Context, m Message) error {
+	now := time.Now()
+	if !s.permits(m.Channel) || m.ID == "" || m.Sender == ""  ||
+		m.Time.Before(now.Add(-24*time.Hour)) || m.Time.After(now.Add(2*time.Minute)) {
+		return nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid) VALUES (?)`, m.Channel); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO inbox (channel, sender, message_id, body, memory, assignees, received_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel, sender, message_id) DO NOTHING`,
+		m.Channel, m.Sender, m.ID, m.Body, m.Original, encodeMentions(m.Assignees), m.Time.Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Service) IsPaused(ctx context.Context) (bool, error) {
+	var paused bool
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE name='paused'`).Scan(&paused)
+	return paused, err
+}
+
+func (s *Service) SetPaused(ctx context.Context, paused bool) error {
+	s.sends.Lock()
+	defer s.sends.Unlock()
+	_, err := s.DB.ExecContext(ctx, `UPDATE settings SET value=? WHERE name='paused'`, paused)
+	return err
+}
+
+func (s *Service) TaskList(ctx context.Context) ([]Task, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT t.channel, t.id, t.title, r.due_at, r.sent_at FROM tasks t
+		LEFT JOIN reminders r ON t.channel=r.channel AND t.id=r.task_id AND r.cancelled_at IS NULL
+		WHERE t.completed_at IS NULL ORDER BY t.channel, t.id DESC LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tasks []Task
+	for rows.Next() {
+		var task Task
+		if err := rows.Scan(&task.Channel, &task.ID, &task.Title, &task.RemindAt, &task.SentAt); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
+func (s *Service) Run(ctx context.Context) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.work(ctx, "process group commands", s.process)
+			if s.Sender.Ready() {
+				s.work(ctx, "send group replies", s.sendReply)
+			}
+		}
+	}
+}
+
+func (s *Service) work(ctx context.Context, name string, next func(context.Context) (bool, error)) {
+	for i := 0; i < 10 && ctx.Err() == nil; i++ {
+		more, err := next(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.Log.Warn(name, "error", err)
+			}
+			return
+		}
+		if !more {
+			return
+		}
+	}
+}
+
+func (s *Service) interpret(ctx context.Context, body string, now time.Time) (Action, string) {
+	command, rest, _ := strings.Cut(strings.TrimSpace(body), " ")
+	switch {
+	case len(body) > 8000:
+		return Action{}, ""
+	case command == "", strings.EqualFold(command, "help") && rest == "":
+		return Action{}, s.help()
+	case strings.EqualFold(command, "/task"):
+		a, err := parseCommand(rest)
+		if err != nil {
+			return Action{}, s.help()
+		}
+		return a, ""
+	case s.AI == nil:
+		return Action{}, s.help()
+	default:
+		a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String())
+		if a.Kind == Chat {
+			return Action{}, "Hey! Need a hand with a task or a reminder?"
+		}
+		if errors.Is(err, ErrNoAction) {
+			return Action{}, ""
+		}
+		if err != nil {
+			if !errors.Is(err, ErrUnclear) && ctx.Err() == nil {
+				s.Log.Warn("task interpretation unavailable", "error", err)
+			}
+			return Action{}, "I missed part of that.\n" + s.help()
+		}
+		return a, ""
+	}
+}
+
+func (s *Service) help() string {
+	return fmt.Sprintf("Hey! Try %s /task list, /task add <title> [| YYYY-MM-DD HH:MM], /task done <id>, /task remind <id> | YYYY-MM-DD HH:MM, /task once YYYY-MM-DD HH:MM | <title>, /task annual MM-DD [HH:MM] | <title>, /task reminders, /task cancel-reminder <id>, or /task memory [search]. Reminder times use %s.", s.WakeWord, s.Location)
+}
+
+func (s *Service) process(ctx context.Context) (bool, error) {
+	var seq, received int64
+	var channel, body, assignees string
+	err := s.DB.QueryRowContext(ctx, `SELECT seq, channel, body, received_at, assignees FROM inbox
+		WHERE body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
+		ORDER BY seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &assignees)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	now := time.Now()
+	var action Action
+	var output string
+	var reminder int64
+	if s.permits(channel) {
+		action, output = s.interpret(ctx, body, time.Unix(received, 0))
+		if output == "" && action.Kind != "" {
+			if action.Kind == Create && assignees != "[]" {
+				action.Kind = CreateReminder
+				tomorrow := now.In(s.Location).AddDate(0, 0, 1)
+				action.RemindAt = tomorrow.Format("2006-01-02") + " 09:00"
+			}
+			action, reminder, err = action.validate(now, s.Location)
+			if errors.Is(err, ErrUnclear) {
+				output = s.help()
+			} else if err != nil {
+				output = err.Error()
+			}
+		}
+	}
+
+	s.sends.Lock()
+	defer s.sends.Unlock()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var paused bool
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE name='paused'`).Scan(&paused); err != nil || paused {
+		return false, err
+	}
+	var reply, replyID any
+	if s.permits(channel) {
+		if output == "" && action.Kind != "" {
+			output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, assignees)
+			if err != nil {
+				return false, err
+			}
+		}
+		if output != "" {
+			reply, replyID = output, s.Sender.NewMessageID()
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, reply_id=?, retry_at=? WHERE seq=?`,
+		now.Unix(), reply, replyID, now.Unix(), seq)
+	if err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, assignees string) (string, error) {
+	switch a.Kind {
+	case Create, CreateReminder:
+		var id int64
+		err := tx.QueryRowContext(ctx, `UPDATE channels SET next_task=next_task+1 WHERE jid=? RETURNING next_task-1`, channel).Scan(&id)
+		if err != nil {
+			return "", err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO tasks (channel, id, title, assignees, payment) VALUES (?, ?, ?, ?, ?)`, channel, id, a.Title, assignees, a.Payment)
+		if err == nil && reminder > 0 {
+			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64:id,Valid:true}, Title:a.Title, DueAt:reminder, Assignees:assignees, Payment:a.Payment})
+		}
+		return fmt.Sprintf("Got it, added #%d · %s%s", id, a.Title, s.reminderText(reminder)), err
+	case AnnualReminder, OneTimeReminder:
+		id, err := s.putReminder(ctx, tx, channel, Reminder{Title:a.Title, DueAt:reminder, AnnualDay:a.MonthDay, AnnualTime:a.TimeOfDay, Assignees:assignees, Payment:a.Payment})
+		repeat := ""
+		if a.Kind == AnnualReminder {
+			repeat = " each year"
+		}
+		return fmt.Sprintf("Yep, I'll remind you%s. #%d · %s · %s", repeat, id, a.Title,
+			time.Unix(reminder, 0).In(s.Location).Format("2006-01-02 15:04 MST")), err
+	case Reschedule:
+		item := Reminder{TaskID: sql.NullInt64{Int64:a.TaskID, Valid:true}, DueAt:reminder}
+		err := tx.QueryRowContext(ctx, `SELECT title, assignees, payment FROM tasks WHERE channel=? AND id=? AND completed_at IS NULL`,
+			channel, a.TaskID).Scan(&item.Title, &item.Assignees, &item.Payment)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = s.putReminder(ctx, tx, channel, item)
+		return fmt.Sprintf("Updated task #%d%s", a.TaskID, s.reminderText(reminder)), err
+	case Complete:
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET completed_at=? WHERE channel=? AND id=? AND completed_at IS NULL`,
+			now, channel, a.TaskID)
+		if err != nil {
+			return "", err
+		}
+		count, err := result.RowsAffected()
+		if count == 0 || err != nil {
+			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE reminders SET cancelled_at=?, retry_at=NULL WHERE channel=? AND task_id=?`, now, channel, a.TaskID)
+		return fmt.Sprintf("Nice, marked #%d done.", a.TaskID), err
+	case CancelReminder:
+		result, err := tx.ExecContext(ctx, `UPDATE reminders SET cancelled_at=?, retry_at=NULL
+			WHERE channel=? AND id=? AND task_id IS NULL AND cancelled_at IS NULL AND retry_at IS NOT NULL`, now, channel, a.TaskID)
+		if err != nil {
+			return "", err
+		}
+		count, err := result.RowsAffected()
+		if count == 0 || err != nil {
+			return fmt.Sprintf("No active standalone reminder #%d in this group.", a.TaskID), err
+		}
+		return fmt.Sprintf("Okay, cancelled reminder #%d.", a.TaskID), nil
+	case Memory:
+		return s.memory(ctx, tx, channel, a.Query, seq)
+	case RemindersList:
+		return s.listReminders(ctx, tx, channel)
+	case List:
+		return s.list(ctx, tx, channel)
+	default:
+		return "", ErrUnclear
+	}
+}
+
+func (s *Service) list(ctx context.Context, tx *sql.Tx, channel string) (string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.id, t.title, COALESCE(r.due_at,0), r.sent_at FROM tasks t
+		LEFT JOIN reminders r ON t.channel=r.channel AND t.id=r.task_id AND r.cancelled_at IS NULL
+		WHERE t.channel=? AND t.completed_at IS NULL ORDER BY t.id DESC LIMIT 16`, channel)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id, deadline int64
+		var sent sql.NullInt64
+		var title string
+		if err := rows.Scan(&id, &title, &deadline, &sent); err != nil {
+			return "", err
+		}
+		if len(lines) == 15 {
+			lines = append(lines, "More open tasks are available in the dashboard.")
+			break
+		}
+		if sent.Valid {
+			deadline = 0
+		}
+		lines = append(lines, fmt.Sprintf("#%d · %s%s", id, title, s.reminderText(deadline)))
+	}
+	if len(lines) == 0 {
+		return "There are no open tasks in this group.", rows.Err()
+	}
+	return strings.Join(lines, "\n"), rows.Err()
+}
+
+func (s *Service) reminderText(at int64) string {
+	if at == 0 {
+		return ""
+	}
+	return " · reminder " + time.Unix(at, 0).In(s.Location).Format("2006-01-02 15:04 MST")
+}
+
+func encodeMentions(mentions []string) string {
+	if len(mentions) == 0 {
+		return "[]"
+	}
+	encoded, _ := json.Marshal(mentions)
+	return string(encoded)
+}

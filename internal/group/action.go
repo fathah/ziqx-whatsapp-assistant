@@ -1,0 +1,202 @@
+package group
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Kind string
+
+const (
+	Create         Kind = "create"
+	CreateReminder Kind = "create_reminder"
+	AnnualReminder Kind = "annual_reminder"
+	OneTimeReminder Kind = "one_time_reminder"
+	RemindersList Kind = "reminders"
+	Chat Kind = "chat"
+	CancelReminder Kind = "cancel_reminder"
+	Memory Kind = "memory"
+	Reschedule     Kind = "reschedule"
+	Complete       Kind = "complete"
+	List           Kind = "list"
+)
+
+type Action struct {
+	Kind     Kind
+	Title    string
+	TaskID   int64
+	RemindAt string
+	Query string
+	MonthDay string
+	TimeOfDay string
+	Payment bool
+}
+
+type Interpreter interface {
+	Interpret(ctx context.Context, text string, now time.Time, zone string) (Action, error)
+}
+
+var (
+	ErrNoAction = errors.New("no task action")
+	ErrUnclear = errors.New("unclear task request")
+	taskIDs    = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
+)
+
+func ExplicitTaskID(text string) (int64, bool) {
+	matches := taskIDs.FindAllStringSubmatch(text, 2)
+	if len(matches) != 1 {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(matches[0][1], 10, 64)
+	return id, err == nil
+}
+
+func parseCommand(text string) (Action, error) {
+	command, rest, _ := strings.Cut(strings.TrimSpace(text), " ")
+	rest = strings.TrimSpace(rest)
+	first, second, separated := strings.Cut(rest, "|")
+	first, second = strings.TrimSpace(first), strings.TrimSpace(second)
+	command = strings.ToLower(command)
+	switch command {
+	case "add":
+		if separated {
+			return Action{Kind: CreateReminder, Title: first, RemindAt: second}, nil
+		}
+		return Action{Kind: Create, Title: first}, nil
+	case "once":
+		if separated {
+			return Action{Kind: OneTimeReminder, Title: second, RemindAt: first}, nil
+		}
+	case "reminders":
+		if rest == "" {
+			return Action{Kind: RemindersList}, nil
+		}
+	case "annual":
+		if separated {
+			parts := strings.Fields(first)
+			if len(parts) == 1 {
+				return Action{Kind: AnnualReminder, Title: second, MonthDay: parts[0]}, nil
+			}
+			if len(parts) == 2 {
+				return Action{Kind: AnnualReminder, Title: second, MonthDay: parts[0], TimeOfDay: parts[1]}, nil
+			}
+		}
+	case "memory":
+		return Action{Kind: Memory, Query: rest}, nil
+	case "cancel-reminder":
+		id, err := strconv.ParseInt(strings.TrimPrefix(rest, "#"), 10, 64)
+		if err == nil && id > 0 {
+			return Action{Kind: CancelReminder, TaskID: id}, nil
+		}
+	case "list":
+		if rest == "" {
+			return Action{Kind: List}, nil
+		}
+	case "done", "remind":
+		id, err := strconv.ParseInt(strings.TrimPrefix(first, "#"), 10, 64)
+		if err == nil && id > 0 {
+			if command == "done" && !separated {
+				return Action{Kind: Complete, TaskID: id}, nil
+			}
+			if command == "remind" && separated {
+				return Action{Kind: Reschedule, TaskID: id, RemindAt: second}, nil
+			}
+		}
+	}
+	return Action{}, ErrUnclear
+}
+
+func (a Action) validate(now time.Time, local *time.Location) (Action, int64, error) {
+	a.Title = strings.Join(strings.Fields(a.Title), " ")
+	switch a.Kind {
+	case Create, CreateReminder, AnnualReminder, OneTimeReminder:
+		if len(a.Title) == 0 || len(a.Title) > 240 || a.TaskID != 0 {
+			return a, 0, ErrUnclear
+		}
+	case Reschedule, Complete, CancelReminder:
+		if a.TaskID <= 0 || a.Title != "" {
+			return a, 0, ErrUnclear
+		}
+	case List, Memory, RemindersList:
+		if a.TaskID != 0 || a.Title != "" {
+			return a, 0, ErrUnclear
+		}
+	default:
+		return a, 0, ErrUnclear
+	}
+	a.Query = strings.TrimSpace(a.Query)
+	if len(a.Query) > 160 || a.Kind != Memory && a.Query != "" {
+		return a, 0, ErrUnclear
+	}
+	if a.Kind == AnnualReminder {
+		if a.RemindAt != "" {
+			return a, 0, ErrUnclear
+		}
+		if a.TimeOfDay == "" {
+			a.TimeOfDay = "09:00"
+		}
+		next, err := NextAnnual(now, local, a.MonthDay, a.TimeOfDay)
+		if err != nil {
+			return a, 0, fmt.Errorf("Use an annual date of MM-DD and an optional 24-hour time of HH:MM.")
+		}
+		return a, next.Unix(), nil
+	}
+	if a.MonthDay != "" || a.TimeOfDay != "" {
+		return a, 0, ErrUnclear
+	}
+	if a.Kind != CreateReminder && a.Kind != OneTimeReminder && a.Kind != Reschedule {
+		if a.RemindAt != "" {
+			return a, 0, ErrUnclear
+		}
+		return a, 0, nil
+	}
+	date, err := parseTime(a.RemindAt, local)
+	if err != nil || !date.After(now) {
+		return a, 0, fmt.Errorf("Choose a future reminder time in %s using YYYY-MM-DD HH:MM or an RFC3339 timestamp.", local)
+	}
+	return a, date.Unix(), nil
+}
+
+func parseTime(value string, local *time.Location) (time.Time, error) {
+	if absolute, err := time.Parse(time.RFC3339, value); err == nil {
+		return absolute, nil
+	}
+	const format = "2006-01-02 15:04"
+	date, err := time.ParseInLocation(format, value, local)
+	if err != nil || date.Format(format) != value {
+		return time.Time{}, ErrUnclear
+	}
+	_, offset := date.Zone()
+	for _, nearby := range []time.Time{date.Add(-24 * time.Hour), date.Add(24 * time.Hour)} {
+		_, nearbyOffset := nearby.Zone()
+		if nearbyOffset != offset && date.Add(time.Duration(offset-nearbyOffset)*time.Second).Format(format) == value {
+			return time.Time{}, ErrUnclear
+		}
+	}
+	return date, nil
+}
+
+func NextAnnual(now time.Time, loc *time.Location, monthDay, clock string) (time.Time, error) {
+	day, err := time.Parse("01-02", monthDay)
+	if err != nil || day.Format("01-02") != monthDay {
+		return time.Time{}, ErrUnclear
+	}
+	at, err := time.Parse("15:04", clock)
+	if err != nil || at.Format("15:04") != clock {
+		return time.Time{}, ErrUnclear
+	}
+	year := now.In(loc).Year()
+	for y := year; y <= year+8; y++ {
+		date := time.Date(y, day.Month(), day.Day(), at.Hour(), at.Minute(), 0, 0, loc)
+		if date.Month() == day.Month() && date.Day() == day.Day() && date.After(now) &&
+			date.Hour() == at.Hour() && date.Minute() == at.Minute() {
+			return date, nil
+		}
+	}
+	return time.Time{}, ErrUnclear
+}
