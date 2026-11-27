@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"ziqx/whatsapp-assistant/internal/auth"
 	"ziqx/whatsapp-assistant/internal/group"
 )
 
@@ -57,16 +56,10 @@ type WhatsApp interface {
 	QR() []byte
 }
 
-type AuthSettings interface {
-	Keyword(context.Context) (string, error)
-	SetKeyword(context.Context, string) error
-}
-
 type Service struct {
 	DB           *sql.DB
 	Group        *group.Service
 	WhatsApp     WhatsApp
-	Auth         AuthSettings
 	AuthEnabled  bool
 	Log          *slog.Logger
 	Password     string
@@ -264,13 +257,11 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, sess session) {
 		s.WhatsApp.RequestPair()
 	case "approve", "revoke":
 		err = s.Group.SetApproval(r.Context(), r.PostForm.Get("group"), r.PostForm.Get("action") == "approve")
-	case "keyword":
-		err = s.Auth.SetKeyword(r.Context(), r.PostForm.Get("keyword"))
 	default:
 		http.Error(w, "invalid action", http.StatusBadRequest)
 		return
 	}
-	if errors.Is(err, auth.ErrKeyword) || errors.Is(err, group.ErrUnknownGroup) {
+	if errors.Is(err, group.ErrUnknownGroup) {
 		s.dashboard(w, r, sess, err.Error())
 		return
 	}
@@ -308,11 +299,6 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request, sess session
 		s.fail(w, err)
 		return
 	}
-	keyword, err := s.Auth.Keyword(ctx)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
 	jobs := []job{{Name: "Reminders", Spec: s.ReminderCron}, {Name: "Cleanup", Spec: s.CleanupCron}}
 	for i := range jobs {
 		entry := &jobs[i]
@@ -331,16 +317,16 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request, sess session
 		}
 	}
 	s.render(w, http.StatusOK, "dashboard.html", struct {
-		State, CSRF, Keyword, Message, WakeWord, Expiry string
-		Paused, AuthEnabled                             bool
-		Location                                        *time.Location
-		Channels                                        []group.Channel
-		Tasks                                           []group.Task
-		Reminders                                       []group.Reminder
-		Jobs                                            []job
-		Names                                           map[string]string
+		State, CSRF, Message, WakeWord, Expiry string
+		Paused, AuthEnabled                    bool
+		Location                               *time.Location
+		Channels                               []group.Channel
+		Tasks                                  []group.Task
+		Reminders                              []group.Reminder
+		Jobs                                   []job
+		Names                                  map[string]string
 	}{
-		s.WhatsApp.State(), sess.csrf, keyword, message, s.Group.WakeWord, strconv.FormatInt(sess.expiry, 10),
+		s.WhatsApp.State(), sess.csrf, message, s.Group.WakeWord, strconv.FormatInt(sess.expiry, 10),
 		paused, s.AuthEnabled, s.Location, channels, tasks, reminders, jobs, names,
 	})
 }

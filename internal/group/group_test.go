@@ -39,10 +39,43 @@ type fakeAI struct {
 	sentHistory [][]string
 }
 
-func (f *fakeAI) Interpret(_ context.Context, text string, _ time.Time, _ string, history []string) (Action, error) {
+func TestQuestionWithoutAIKeepsTaskHelpExplicit(t *testing.T) {
+	s := &Service{WakeWord: "@ziqxy", Location: time.UTC}
+	if action, reply := s.interpret(t.Context(), "What is the distance between Jupiter and Earth?", time.Now(), nil, 0); action.Kind != "" ||
+		!strings.Contains(reply, "AI connected") || strings.Contains(reply, "/task") {
+		t.Fatalf("unexpected question fallback: %+v %q", action, reply)
+	}
+	if _, reply := s.interpret(t.Context(), "help", time.Now(), nil, 0); !strings.Contains(reply, "/task list") {
+		t.Fatalf("explicit help did not show the commands: %q", reply)
+	}
+}
+
+func TestAmbiguousMeetingAsksForMissingSchedule(t *testing.T) {
+	now := time.Date(2026, time.November, 27, 16, 35, 0, 0, time.UTC)
+	_, when, err := (Action{
+		Kind: OneTimeReminder, Title: "Meeting with the team", MissingSchedule: "day_and_am_pm",
+	}).validate(now, time.UTC)
+	if when != 0 || err == nil || err.Error() != "What day is that, and did you mean AM or PM?" {
+		t.Fatalf("ambiguous meeting returned %d and %v", when, err)
+	}
+	_, when, err = (Action{
+		Kind: OneTimeReminder, Title: "Meeting with the team", RemindAt: "2026-11-28 15:40",
+	}).validate(now, time.UTC)
+	if err != nil || when != time.Date(2026, time.November, 28, 15, 40, 0, 0, time.UTC).Unix() {
+		t.Fatalf("clear meeting returned %d and %v", when, err)
+	}
+	_, when, err = (Action{
+		Kind: OneTimeReminder, Title: "Meeting with the team", RemindAt: "2026-11-27 15:40",
+	}).validate(now, time.UTC)
+	if when != 0 || err == nil || !strings.Contains(err.Error(), "already passed") {
+		t.Fatalf("past meeting returned %d and %v", when, err)
+	}
+}
+
+func (f *fakeAI) Interpret(_ context.Context, text string, _ time.Time, _ string, history []string, _ int) (Action, error) {
 	f.sentHistory = append(f.sentHistory, history)
 	if strings.Contains(text, "BSNL") {
-		return Action{Kind: Create, Title: "Pay BSNL WiFi", Payment: true}, nil
+		return Action{Kind: Create, Title: "Pay BSNL WiFi", Payment: true, Recipients: []int{0}}, nil
 	}
 	return Action{Kind: Ask, Reply: "Yep, I can help."}, nil
 }
@@ -127,7 +160,7 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 	}
 	messages := []Message{
 		{Channel: chat, Sender: "111@lid", ID: "first", Body: "/task annual 11-20 | abc.com renewal", Time: time.Now()},
-		{Channel: chat, Sender: "111@lid", ID: "second", Body: "BSNL WiFi is due, [mentioned person]", Time: time.Now(), Assignees: []string{assignee}},
+		{Channel: chat, Sender: "111@lid", ID: "second", Body: "BSNL WiFi is due, [member 1]", Time: time.Now(), Mentions: []string{assignee, "777@lid"}},
 	}
 	for _, m := range messages {
 		if err := s.Enqueue(ctx, m); err != nil {
@@ -151,7 +184,8 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 	if err := s.Reminders(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(send.sent) != 2 || send.sent[1].chat != chat || !strings.Contains(send.sent[1].text, "did you pay") ||
+	if len(send.sent) != 2 || !strings.Contains(send.sent[0].text, "Hey everyone") || len(send.sent[0].mentions) != 0 ||
+		send.sent[1].chat != chat || !strings.Contains(send.sent[1].text, "did you pay") ||
 		len(send.sent[1].mentions) != 1 || send.sent[1].mentions[0] != assignee {
 		t.Fatalf("unexpected deliveries: %+v", send.sent)
 	}

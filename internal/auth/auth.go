@@ -33,17 +33,22 @@ CREATE TABLE IF NOT EXISTS verifications (
 );
 CREATE INDEX IF NOT EXISTS verifications_phone ON verifications (phone, expires_at);
 CREATE INDEX IF NOT EXISTS verifications_expiry ON verifications (expires_at);
-CREATE TABLE IF NOT EXISTS auth_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-INSERT OR IGNORE INTO auth_settings (name,value) VALUES ('keyword','ZAUTH');
 `
 
 var (
 	phonePattern   = regexp.MustCompile(`^[1-9][0-9]{6,14}$`)
 	keywordPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_-]{1,23}$`)
-	ErrKeyword     = errors.New("Use 2–24 letters, digits, hyphens or underscores, starting with a letter.")
 )
 
 func ValidPhone(digits string) bool { return phonePattern.MatchString(digits) }
+
+func NormalizeKeyword(keyword string) (string, error) {
+	keyword = strings.ToUpper(strings.TrimSpace(keyword))
+	if !keywordPattern.MatchString(keyword) {
+		return "", errors.New("use 2–24 letters, digits, hyphens or underscores, starting with a letter")
+	}
+	return keyword, nil
+}
 
 type Service struct {
 	DB           *sql.DB
@@ -54,6 +59,7 @@ type Service struct {
 	BusinessID   string
 	AppSecret    string
 	WebhookToken string
+	Keyword      string
 }
 
 func (s *Service) RegisterAPI(mux *http.ServeMux) {
@@ -114,23 +120,27 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 	digest := sha256.Sum256([]byte(code))
 	now := time.Now().UTC()
 	expires := now.Add(TTL)
-	var keyword string
-	err = s.DB.QueryRowContext(r.Context(), `
+	result, err := s.DB.ExecContext(r.Context(), `
 		INSERT INTO verifications (id, code_hash, phone, created_at, expires_at, keyword)
-		SELECT ?, ?, ?, ?, ?, (SELECT value FROM auth_settings WHERE name='keyword')
-		WHERE (SELECT COUNT(*) FROM verifications WHERE phone=? AND expires_at>?) < 5
-		RETURNING keyword`, id, digest[:], phone, now.Unix(), expires.Unix(), phone, now.Unix()).Scan(&keyword)
-	if errors.Is(err, sql.ErrNoRows) {
-		w.Header().Set("Retry-After", "60")
-		reply(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_challenges"})
-		return
-	}
+		SELECT ?, ?, ?, ?, ?, ?
+		WHERE (SELECT COUNT(*) FROM verifications WHERE phone=? AND expires_at>?) < 5`,
+		id, digest[:], phone, now.Unix(), expires.Unix(), s.Keyword, phone, now.Unix())
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if rows == 0 {
+		w.Header().Set("Retry-After", "60")
+		reply(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_challenges"})
+		return
+	}
 	link := url.URL{Scheme: "https", Host: "wa.me", Path: "/" + s.Phone}
-	link.RawQuery = url.Values{"text": {keyword + " " + code}}.Encode()
+	link.RawQuery = url.Values{"text": {s.Keyword + " " + code}}.Encode()
 	reply(w, http.StatusCreated, struct {
 		ID          string    `json:"id"`
 		WhatsAppURL string    `json:"whatsapp_url"`
@@ -195,21 +205,6 @@ func (s *Service) consume(w http.ResponseWriter, r *http.Request) {
 		Phone      string    `json:"phone"`
 		VerifiedAt time.Time `json:"verified_at"`
 	}{"+" + phone, time.Unix(verifiedAt, 0).UTC()})
-}
-
-func (s *Service) Keyword(ctx context.Context) (string, error) {
-	var keyword string
-	err := s.DB.QueryRowContext(ctx, `SELECT value FROM auth_settings WHERE name='keyword'`).Scan(&keyword)
-	return keyword, err
-}
-
-func (s *Service) SetKeyword(ctx context.Context, keyword string) error {
-	keyword = strings.ToUpper(strings.TrimSpace(keyword))
-	if !keywordPattern.MatchString(keyword) {
-		return ErrKeyword
-	}
-	_, err := s.DB.ExecContext(ctx, `UPDATE auth_settings SET value=? WHERE name='keyword'`, keyword)
-	return err
 }
 
 func (s *Service) Cleanup(ctx context.Context) error {

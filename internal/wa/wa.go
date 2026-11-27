@@ -341,8 +341,8 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	if strings.TrimSpace(original) == "" {
 		return group.Message{}, false
 	}
-	body, called := removeWake(original, a.wakeWord)
-	var assignees []string
+	body, called := replaceMention(original, a.wakeWord, "")
+	var mentions []string
 	seen := make(map[string]bool)
 	for _, raw := range extended.GetContextInfo().GetMentionedJID() {
 		jid, err := types.ParseJID(raw)
@@ -352,12 +352,12 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		jid = jid.ToNonAD()
 		token := regexp.MustCompile(`(^|[^\pL\pN_@])@` + regexp.QuoteMeta(jid.User) + `([^\pL\pN_@]|$)`)
 		if jid == ownPhone || jid == ownLID {
-			body, _ = removeWake(body, token)
+			body, _ = replaceMention(body, token, "")
 			called = true
 		} else if !seen[jid.String()] {
 			seen[jid.String()] = true
-			assignees = append(assignees, jid.String())
-			body = token.ReplaceAllString(body, "${1}[mentioned person]${2}")
+			body, _ = replaceMention(body, token, group.MentionLabel(len(mentions)))
+			mentions = append(mentions, jid.String())
 		}
 	}
 	if !called {
@@ -371,22 +371,22 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 			chat = preferred
 		}
 		sender = chat
-		assignees = nil
+		mentions = nil
 	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
-		Original: original, Body: strings.Trim(strings.TrimSpace(body), " ,.!?:;"), Assignees: assignees, Personal: personal,
+		Original: original, Body: strings.Trim(strings.TrimSpace(body), " ,.!?:;"), Mentions: mentions, Personal: personal,
 	}, true
 }
 
-func removeWake(body string, pattern *regexp.Regexp) (string, bool) {
+func replaceMention(body string, pattern *regexp.Regexp, replacement string) (string, bool) {
 	found := false
 	for {
 		match := pattern.FindStringSubmatchIndex(body)
 		if match == nil {
 			return body, found
 		}
-		body = body[:match[3]] + body[match[4]:]
+		body = body[:match[3]] + replacement + body[match[4]:]
 		found = true
 	}
 }

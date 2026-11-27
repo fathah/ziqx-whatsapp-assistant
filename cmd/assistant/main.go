@@ -78,8 +78,9 @@ func run(ctx context.Context, log *slog.Logger) error {
 	assistant := &group.Service{DB: groupDB, AI: cfg.interpreter, Sender: transport,
 		Log: log, Location: cfg.location, WakeWord: cfg.wakeWord, VerificationPhone: cfg.authPhone}
 	verification := &auth.Service{DB: authDB, Log: log, APIToken: cfg.authAPIKey, Phone: cfg.authPhone,
-		PhoneID: cfg.phoneID, BusinessID: cfg.businessID, AppSecret: cfg.appSecret, WebhookToken: cfg.webhookToken}
-	panel := &admin.Service{DB: adminDB, Group: assistant, WhatsApp: transport, Auth: verification, AuthEnabled: cfg.authEnabled,
+		PhoneID: cfg.phoneID, BusinessID: cfg.businessID, AppSecret: cfg.appSecret, WebhookToken: cfg.webhookToken,
+		Keyword: cfg.authKeyword}
+	panel := &admin.Service{DB: adminDB, Group: assistant, WhatsApp: transport, AuthEnabled: cfg.authEnabled,
 		Log: log, Password: cfg.adminPassword, Secure: !cfg.adminInsecure, Location: cfg.location,
 		ReminderCron: cfg.reminderCron, CleanupCron: cfg.cleanupCron}
 

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"ziqx/whatsapp-assistant/internal/auth"
 	"ziqx/whatsapp-assistant/internal/group"
 	"ziqx/whatsapp-assistant/internal/sqlite"
 )
@@ -23,7 +22,7 @@ func (offlineWhatsApp) State() string     { return "Unpaired" }
 func (offlineWhatsApp) RequestPair() bool { return true }
 func (offlineWhatsApp) QR() []byte        { return nil }
 
-func TestAdminPasswordSessionAndKeyword(t *testing.T) {
+func TestAdminPasswordSessionAndSettings(t *testing.T) {
 	dir := t.TempDir()
 	adminDB, err := sqlite.Open(t.Context(), filepath.Join(dir, "admin.db"), Schema)
 	if err != nil {
@@ -35,13 +34,7 @@ func TestAdminPasswordSessionAndKeyword(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer groupDB.Close()
-	authDB, err := sqlite.Open(t.Context(), filepath.Join(dir, "auth.db"), auth.Schema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer authDB.Close()
-	settings := &auth.Service{DB: authDB}
-	s := &Service{DB: adminDB, Group: &group.Service{DB: groupDB, WakeWord: "@ziqxy"}, Auth: settings,
+	s := &Service{DB: adminDB, Group: &group.Service{DB: groupDB, WakeWord: "@ziqxy"},
 		Location: time.UTC, WhatsApp: offlineWhatsApp{}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Password: "admin-pass-for-tests", Secure: true}
 	handler := s.Handler()
@@ -81,16 +74,24 @@ func TestAdminPasswordSessionAndKeyword(t *testing.T) {
 	if page.Code != http.StatusOK || len(match) != 2 || !strings.Contains(page.Body.String(), "Group approvals") {
 		t.Fatalf("dashboard did not render: %d %s", page.Code, page.Body)
 	}
-	form := url.Values{"action": {"keyword"}, "keyword": {"zlogin"}}
+	if strings.Contains(page.Body.String(), `name="keyword"`) {
+		t.Fatal("dashboard still shows the auth keyword editor")
+	}
+	form := url.Values{"action": {"pause"}}
 	if bad := request("POST", "/settings", form, cookie); bad.Code != http.StatusForbidden {
 		t.Fatalf("missing CSRF returned %d", bad.Code)
 	}
 	form.Set("csrf", match[1])
 	if ok := request("POST", "/settings", form, cookie); ok.Code != http.StatusSeeOther {
-		t.Fatalf("keyword update returned %d", ok.Code)
+		t.Fatalf("pause returned %d", ok.Code)
 	}
-	if keyword, err := settings.Keyword(t.Context()); err != nil || keyword != "ZLOGIN" {
-		t.Fatalf("keyword: %q %v", keyword, err)
+	if paused, err := s.Group.IsPaused(t.Context()); err != nil || !paused {
+		t.Fatalf("pause did not take effect: %v %v", paused, err)
+	}
+	form.Set("action", "keyword")
+	form.Set("keyword", "ZLOGIN")
+	if old := request("POST", "/settings", form, cookie); old.Code != http.StatusBadRequest {
+		t.Fatalf("old keyword endpoint returned %d", old.Code)
 	}
 	if _, err := adminDB.ExecContext(t.Context(), `UPDATE admin_sessions SET expires_at=0`); err != nil {
 		t.Fatal(err)

@@ -29,7 +29,7 @@ func TestVerificationAcceptsOnlyMatchingSignedWebhookAndConsumesOnce(t *testing.
 	}
 	defer db.Close()
 	s := &Service{DB: db, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), APIToken: "test-api-secret",
-		Phone: "919000000001", PhoneID: "123", BusinessID: "456", AppSecret: "test-app-secret", WebhookToken: "test-webhook-token"}
+		Phone: "919000000001", PhoneID: "123", BusinessID: "456", AppSecret: "test-app-secret", WebhookToken: "test-webhook-token", Keyword: "ZAUTH"}
 	api, hook := http.NewServeMux(), http.NewServeMux()
 	s.RegisterAPI(api)
 	s.RegisterWebhook(hook)
@@ -63,8 +63,14 @@ func TestVerificationAcceptsOnlyMatchingSignedWebhookAndConsumesOnce(t *testing.
 	if !ok || prefix != "ZAUTH" || len(code) != 32 {
 		t.Fatalf("unexpected challenge text %q", link.Query().Get("text"))
 	}
-	if err := s.SetKeyword(t.Context(), "ZLOGIN"); err != nil {
-		t.Fatal(err)
+	updated := *s
+	updated.Keyword = "ZLOGIN"
+	api, hook = http.NewServeMux(), http.NewServeMux()
+	updated.RegisterAPI(api)
+	updated.RegisterWebhook(hook)
+	newChallenge := authRequest(api, updated.APIToken, "POST", "/v1/verifications", `{"phone":"+919000000002"}`)
+	if newChallenge.Code != http.StatusCreated || !strings.Contains(newChallenge.Body.String(), "text=ZLOGIN+") {
+		t.Fatalf("new challenges did not use the configured keyword: %d %s", newChallenge.Code, newChallenge.Body)
 	}
 	path := "/v1/verifications/" + challenge.ID
 	if got := authRequest(api, s.APIToken, "POST", path+"/consume", ""); got.Code != http.StatusConflict {

@@ -24,7 +24,9 @@ The `assistant-data` volume holds the WhatsApp device session, assistant state, 
 Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. Use the wake word in private messages too.
 
 - `@ziqxy add a task to send the board pack tomorrow at 4pm`
-- `BSNL WiFi is due, @Althaf @ziqxy` assigns the task when `@Althaf` is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the same group. For a payment task it asks if they paid it.
+- `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. If the day or AM/PM is unclear, the assistant asks for it before scheduling.
+- Tasks and reminders are for everyone in the group by default. Jev uses native WhatsApp mentions to distinguish assignees and reminder recipients from people mentioned in context.
+- `BSNL WiFi is due, @Althaf @ziqxy` assigns the task to Althaf when his tag is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the group and asks if they paid it.
 - `@ziqxy remind us about abc.com renewal every year on November 20th` schedules a yearly reminder. Calendar dates without a stated time for annual reminders use 9:00 AM. Yearly reminders keep their original timezone. A missed reminder is sent after reconnecting, and multiple missed yearly occurrences produce one catch-up.
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
@@ -58,11 +60,11 @@ Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.types
 
 1. Fill in `AUTH_WHATSAPP_PHONE`, `META_PHONE_NUMBER_ID`, `META_WABA_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, and `AUTH_API_TOKEN` in `.env`. Use a separate random secret for each token. Register your HTTPS callback as `/webhooks/whatsapp` and subscribe the WABA to `messages`. The webhook validates Meta’s [request signature and subscription challenge](https://developers.facebook.com/docs/graph-api/webhooks/getting-started/). It verifies only events from the configured account and phone number.
 2. Your auth backend calls `POST /v1/verifications` with an `Authorization: Bearer <AUTH_API_TOKEN>` header and a JSON body like `{"phone":"+919876543210"}`. The response contains a private challenge `id`, `whatsapp_url`, and `expires_at`.
-3. Store the challenge ID server-side against the browser session and expected account. Give the browser the URL. The user opens it and sends the prefilled `ZAUTH <one-time code>` themselves. You can change the auth word in the panel without invalidating challenges that were already issued.
+3. Store the challenge ID server-side against the browser session and expected account. Give the browser the URL. The user opens it and sends the prefilled `ZAUTH <one-time code>` themselves. To change the auth word, set `AUTH_KEYWORD` in `.env` and restart the service with the updated environment. Existing challenges keep the word they were issued with.
 4. The backend polls `GET /v1/verifications/{id}` with the bearer token. Once verified, call `POST /v1/verifications/{id}/consume` and compare the returned `phone` to the expected account before issuing a Ziqx Auth session. The success response contains `phone` and `verified_at`. Keep polling and the bearer token in your backend. Issue your own application session there.
 
 Challenges expire after five minutes. The sender's webhook number must match the phone used to create the challenge. Each proof can be consumed once. The API returns HTTP 409 when a challenge is pending or already consumed, 410 when expired, and 404 after expired records are cleaned up. If Meta supplies a sender without a phone number, the message cannot prove ownership of an E.164 number.
 
 ## Develop locally
 
-Use Go 1.26 or later and a C compiler for SQLite. Run `go test ./...` and `go vet ./...`. For a local run, export the environment variables you need, then start with `go run ./cmd/assistant`.
+Use Go 1.26 or later and a C compiler for SQLite. Run `go test ./...` and `go vet ./...`. For a local run, configure `.env` and start with `go run ./cmd/assistant` from the project directory. Exported environment variables take precedence over values in `.env`.

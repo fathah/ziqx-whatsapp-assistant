@@ -58,11 +58,16 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	if taskID.Valid {
 		label = fmt.Sprintf("task #%d", taskID.Int64)
 	}
-	text := fmt.Sprintf("Hey, quick reminder about %s (%s).", title, label)
-	if len(mentions) > 0 && payment {
+	var text string
+	switch {
+	case len(mentions) == 0:
+		text = fmt.Sprintf("Hey everyone, quick reminder about %s (%s).", title, label)
+	case payment:
 		text = fmt.Sprintf("Hey, did you pay this yet? %s (%s)", title, label)
-	} else if len(mentions) > 0 {
+	case taskID.Valid:
 		text = fmt.Sprintf("Hey, is this done yet? %s (%s)", title, label)
+	default:
+		text = fmt.Sprintf("Hey, quick reminder about %s (%s).", title, label)
 	}
 	sent := s.deliver(ctx, channel, messageID, text, mentions)
 	if ctx.Err() != nil {

@@ -24,7 +24,7 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 		}},
 	}
 	message, ok := adapter.inbound(event, bot, botLID)
-	if !ok || message.Body != "BSNL WiFi is due, [mentioned person]" || len(message.Assignees) != 1 || message.Assignees[0] != "12345678@lid" {
+	if !ok || message.Body != "BSNL WiFi is due, [member 1]" || len(message.Mentions) != 1 || message.Mentions[0] != "12345678@lid" {
 		t.Fatalf("unexpected mapped mention: %+v %v", message, ok)
 	}
 	event.Message.ExtendedTextMessage.Text = proto.String("@ziqxy-tools hello")
@@ -33,7 +33,7 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 	}
 	event.Message.ExtendedTextMessage.Text = proto.String("@88888888 what is EPF?")
 	event.Message.ExtendedTextMessage.ContextInfo.MentionedJID = []string{botLID.String()}
-	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "what is EPF" || len(message.Assignees) != 0 {
+	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "what is EPF" || len(message.Mentions) != 0 {
 		t.Fatalf("native bot mention failed: %+v %v", message, ok)
 	}
 }

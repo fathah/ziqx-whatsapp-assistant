@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/joho/godotenv"
+
 	"ziqx/whatsapp-assistant/internal/ai"
 	"ziqx/whatsapp-assistant/internal/auth"
 	"ziqx/whatsapp-assistant/internal/group"
@@ -24,6 +26,7 @@ type config struct {
 	adminInsecure                       bool
 	authEnabled                         bool
 	authAPIKey, authPhone, phoneID      string
+	authKeyword                         string
 	businessID, appSecret, webhookToken string
 	interpreter                         group.Interpreter
 }
@@ -34,6 +37,9 @@ var (
 )
 
 func loadConfig() (config, error) {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return config{}, errors.New("could not load .env")
+	}
 	cfg := config{
 		dataDir: env("DATA_DIR", "./data"), wakeWord: env("WAKE_WORD", "@ziqxy"),
 		adminAddr: env("ADMIN_LISTEN", "127.0.0.1:8080"), apiAddr: env("AUTH_API_LISTEN", "127.0.0.1:8081"),
@@ -60,6 +66,10 @@ func loadConfig() (config, error) {
 	cfg.location, err = time.LoadLocation(env("TIMEZONE", "Asia/Kolkata"))
 	if err != nil {
 		return cfg, fmt.Errorf("TIMEZONE: %w", err)
+	}
+	cfg.authKeyword, err = auth.NormalizeKeyword(env("AUTH_KEYWORD", "ZAUTH"))
+	if err != nil {
+		return cfg, fmt.Errorf("AUTH_KEYWORD: %w", err)
 	}
 	cfg.authEnabled = cfg.authAPIKey != "" || cfg.authPhone != "" || cfg.phoneID != "" || cfg.businessID != "" || cfg.appSecret != "" || cfg.webhookToken != ""
 	if cfg.authEnabled && (len(cfg.authAPIKey) < 32 || !auth.ValidPhone(cfg.authPhone) || !digitsOnly.MatchString(cfg.phoneID) ||

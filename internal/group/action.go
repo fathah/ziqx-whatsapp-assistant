@@ -29,25 +29,30 @@ const (
 )
 
 type Action struct {
-	Kind      Kind
-	Title     string
-	TaskID    int64
-	RemindAt  string
-	Query     string
-	MonthDay  string
-	TimeOfDay string
-	Payment   bool
-	Reply     string
+	Kind            Kind
+	Title           string
+	TaskID          int64
+	RemindAt        string
+	Query           string
+	MonthDay        string
+	TimeOfDay       string
+	MissingSchedule string
+	Recipients      []int
+	Payment         bool
+	Reply           string
 }
 
 type Interpreter interface {
-	Interpret(ctx context.Context, text string, now time.Time, zone string, history []string) (Action, error)
+	Interpret(ctx context.Context, text string, now time.Time, zone string, history []string, mentionCount int) (Action, error)
 }
 
+func MentionLabel(index int) string { return fmt.Sprintf("[member %d]", index+1) }
+
 var (
-	ErrNoAction = errors.New("no task action")
-	ErrUnclear  = errors.New("unclear task request")
-	taskIDs     = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
+	ErrNoAction            = errors.New("no task action")
+	ErrUnclear             = errors.New("unclear task request")
+	ErrTextProviderMissing = errors.New("text provider is not configured")
+	taskIDs                = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
 )
 
 func ExplicitTaskID(text string) (int64, bool) {
@@ -137,7 +142,7 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 		return a, 0, ErrUnclear
 	}
 	if a.Kind == AnnualReminder {
-		if a.RemindAt != "" {
+		if a.RemindAt != "" || a.MissingSchedule != "" {
 			return a, 0, ErrUnclear
 		}
 		if a.TimeOfDay == "" {
@@ -153,16 +158,42 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 		return a, 0, ErrUnclear
 	}
 	if a.Kind != CreateReminder && a.Kind != OneTimeReminder && a.Kind != Reschedule {
-		if a.RemindAt != "" {
+		if a.RemindAt != "" || a.MissingSchedule != "" {
 			return a, 0, ErrUnclear
 		}
 		return a, 0, nil
 	}
+	if a.MissingSchedule != "" {
+		if a.RemindAt != "" {
+			return a, 0, ErrUnclear
+		}
+		return a, 0, missingScheduleQuestion(a.MissingSchedule)
+	}
 	date, err := parseTime(a.RemindAt, local)
-	if err != nil || !date.After(now) {
-		return a, 0, fmt.Errorf("Choose a future reminder time in %s using YYYY-MM-DD HH:MM or an RFC3339 timestamp.", local)
+	if err != nil {
+		return a, 0, errors.New("What day and time should I remind you?")
+	}
+	if !date.After(now) {
+		return a, 0, errors.New("That time has already passed. When should I remind you?")
 	}
 	return a, date.Unix(), nil
+}
+
+func missingScheduleQuestion(missing string) error {
+	switch missing {
+	case "day":
+		return errors.New("What day should I remind you?")
+	case "time":
+		return errors.New("What time should I remind you?")
+	case "am_pm":
+		return errors.New("Is that AM or PM?")
+	case "day_and_am_pm":
+		return errors.New("What day is that, and did you mean AM or PM?")
+	case "day_and_time":
+		return errors.New("What day and time should I remind you?")
+	default:
+		return ErrUnclear
+	}
 }
 
 func parseTime(value string, local *time.Location) (time.Time, error) {

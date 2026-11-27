@@ -37,7 +37,7 @@ input {
 label { font-weight: 610; display: block; margin-bottom: .35rem; }
 .wrap { width: min(70rem, calc(100% - 2rem)); margin-inline: auto; }
 .topbar { background: #fff; border-bottom: 1px solid var(--line); }
-.topbar-inner, .session, .inline-form { display: flex; align-items: center; gap: .7rem; }
+.topbar-inner, .session { display: flex; align-items: center; gap: .7rem; }
 .topbar-inner { justify-content: space-between; min-height: 4.1rem; }
 .brand { display: inline-flex; gap: .55rem; align-items: center; text-decoration: none; color: var(--ink); font-weight: 750; }
 .brand-mark {
@@ -62,7 +62,6 @@ p:last-child { margin-bottom: 0; }
 .badge { display: inline-block; background: #eef1ee; color: #3e5046; border-radius: 2rem; padding: .14rem .66rem; font-weight: 620; white-space: nowrap; }
 .badge.positive { background: #dbf2e4; color: #174e37; }
 .badge.pending { background: #fff0d2; color: #633b06; }
-.setting-form { max-width: 24rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .93rem; }
 th, td { border-bottom: 1px solid var(--line); padding: .64rem .75rem; vertical-align: middle; }
@@ -72,9 +71,12 @@ tr:last-child td { border-bottom: 0; padding-bottom: .1rem; }
 .notice { margin: 0 0 1rem; padding: .7rem .85rem; border-radius: .5rem; background: #fff0d2; color: #633b06; }
 .login-page { min-height: 100svh; display: grid; place-items: center; padding: 1rem; }
 .login-card { width: min(100%, 27rem); padding: 1.75rem; }
-.login-card .brand { margin-bottom: 1.25rem; }
-.login-card h1 { font-size: 2rem; margin-bottom: .25rem; }
-.login-card form button { margin-top: 1rem; width: 100%; }
+.login-card .brand { margin-bottom: 1rem; }
+.login-card h1 { font-size: 2rem; line-height: 1.2; margin-bottom: .375rem; }
+.login-card > .muted { margin-bottom: 1rem; }
+.login-card form { display: grid; gap: .5rem; }
+.login-card label { margin: 0; }
+.login-card input:focus-visible { outline: none; border-color: var(--green); }
 #qr { display: block; image-rendering: pixelated; }
 #qr[hidden] { display: none; }
 @media (max-width: 42rem) {

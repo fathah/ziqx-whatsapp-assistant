@@ -105,7 +105,7 @@ type Service struct {
 type Message struct {
 	Channel, Sender, ID, Body, Original string
 	Time                                time.Time
-	Assignees                           []string
+	Mentions                            []string
 	Personal                            bool
 }
 
@@ -138,7 +138,7 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 		INSERT INTO inbox (channel, sender, message_id, body, memory, context_text, assignees, received_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM channels WHERE jid=? AND approved=1 AND present=1 AND personal=? AND approved_since<=?)
 		ON CONFLICT(channel, sender, message_id) DO NOTHING`,
-		m.Channel, m.Sender, m.ID, pending, m.Original, m.Body, encodeMentions(m.Assignees), m.Time.Unix(), m.Channel, m.Personal, m.Time.Unix()); err != nil {
+		m.Channel, m.Sender, m.ID, pending, m.Original, m.Body, encodeMentions(m.Mentions), m.Time.Unix(), m.Channel, m.Personal, m.Time.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -218,23 +218,28 @@ func (s *Service) work(ctx context.Context, name string, next func(context.Conte
 	}
 }
 
-func (s *Service) interpret(ctx context.Context, body string, now time.Time, history []string) (Action, string) {
+func (s *Service) interpret(ctx context.Context, body string, now time.Time, history []string, mentionCount int) (Action, string) {
 	command, rest, _ := strings.Cut(strings.TrimSpace(body), " ")
 	switch {
 	case len(body) > 8000:
 		return Action{}, ""
-	case command == "", strings.EqualFold(command, "help") && rest == "":
+	case command == "":
+		return Action{}, "Hey! What can I help with?"
+	case strings.EqualFold(command, "help") && rest == "":
 		return Action{}, s.help()
 	case strings.EqualFold(command, "/task"):
 		a, err := parseCommand(rest)
 		if err != nil {
 			return Action{}, s.help()
 		}
+		for index := range mentionCount {
+			a.Recipients = append(a.Recipients, index)
+		}
 		return a, ""
 	case s.AI == nil:
-		return Action{}, s.help()
+		return Action{}, "I need my AI connected before I can answer that."
 	default:
-		a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String(), history)
+		a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String(), history, mentionCount)
 		if err == nil && a.Kind == OutsideScope {
 			return Action{}, "I only know what's been shared with me in this chat."
 		}
@@ -245,14 +250,18 @@ func (s *Service) interpret(ctx context.Context, body string, now time.Time, his
 			}
 			return Action{}, answer
 		}
-		if errors.Is(err, ErrNoAction) {
+		switch {
+		case errors.Is(err, ErrNoAction):
 			return Action{}, ""
-		}
-		if err != nil {
-			if !errors.Is(err, ErrUnclear) && ctx.Err() == nil {
+		case errors.Is(err, ErrTextProviderMissing):
+			return Action{}, "I need my text provider connected to help with that."
+		case errors.Is(err, ErrUnclear):
+			return Action{}, "I missed part of that. Could you say it another way?"
+		case err != nil:
+			if ctx.Err() == nil {
 				s.Log.Warn("task interpretation unavailable", "error", err)
 			}
-			return Action{}, "I missed part of that.\n" + s.help()
+			return Action{}, "I’m having trouble reaching my AI right now. Try again in a bit?"
 		}
 		return a, ""
 	}
@@ -264,13 +273,13 @@ func (s *Service) help() string {
 
 func (s *Service) process(ctx context.Context) (bool, error) {
 	var seq, received int64
-	var channel, body, assignees string
+	var channel, body, storedMentions string
 	var personal bool
 	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal
 		FROM inbox i JOIN channels c ON i.channel=c.jid
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
-		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &assignees, &personal)
+		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -285,21 +294,29 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	action, output := s.interpret(ctx, body, time.Unix(received, 0), history)
+	var mentions []string
+	if err := json.Unmarshal([]byte(storedMentions), &mentions); err != nil {
+		return false, err
+	}
+	if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
+		body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
+	}
+	action, output := s.interpret(ctx, body, time.Unix(received, 0), history, len(mentions))
+	assignees := selectRecipients(mentions, action.Recipients)
 	now := time.Now()
 	var reminder int64
 	if personal && action.Kind != "" && action.Kind != Memory {
 		output = "I keep tasks and reminders in the group where they were added."
 	}
 	if output == "" && action.Kind != "" {
-		if action.Kind == Create && assignees != "[]" {
+		if action.Kind == Create && len(assignees) > 0 {
 			action.Kind = CreateReminder
 			tomorrow := now.In(s.Location).AddDate(0, 0, 1)
 			action.RemindAt = tomorrow.Format("2006-01-02") + " 09:00"
 		}
 		action, reminder, err = action.validate(now, s.Location)
 		if errors.Is(err, ErrUnclear) {
-			output = s.help()
+			output = "I missed a detail there. Could you say it another way?"
 		} else if err != nil {
 			output = err.Error()
 		}
@@ -324,7 +341,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	}
 	var reply, replyID any
 	if output == "" && action.Kind != "" {
-		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, assignees)
+		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, encodeMentions(assignees))
 		if err != nil {
 			return false, err
 		}
@@ -341,6 +358,10 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 }
 
 func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, assignees string) (string, error) {
+	audience := "everyone"
+	if assignees != "[]" {
+		audience = "the tagged folks"
+	}
 	switch a.Kind {
 	case Create, CreateReminder:
 		var id int64
@@ -352,14 +373,14 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		if err == nil && reminder > 0 {
 			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64: id, Valid: true}, Title: a.Title, DueAt: reminder, Assignees: assignees, Payment: a.Payment})
 		}
-		return fmt.Sprintf("Got it, added #%d · %s%s", id, a.Title, s.reminderText(reminder)), err
+		return fmt.Sprintf("Got it, added #%d for %s · %s%s", id, audience, a.Title, s.reminderText(reminder)), err
 	case AnnualReminder, OneTimeReminder:
 		id, err := s.putReminder(ctx, tx, channel, Reminder{Title: a.Title, DueAt: reminder, AnnualDay: a.MonthDay, AnnualTime: a.TimeOfDay, Assignees: assignees, Payment: a.Payment})
 		repeat := ""
 		if a.Kind == AnnualReminder {
 			repeat = " each year"
 		}
-		return fmt.Sprintf("Yep, I'll remind you%s. #%d · %s · %s", repeat, id, a.Title,
+		return fmt.Sprintf("Yep, I'll remind %s%s. #%d · %s · %s", audience, repeat, id, a.Title,
 			time.Unix(reminder, 0).In(s.Location).Format("2006-01-02 15:04 MST")), err
 	case Reschedule:
 		item := Reminder{TaskID: sql.NullInt64{Int64: a.TaskID, Valid: true}, DueAt: reminder}
@@ -451,4 +472,18 @@ func encodeMentions(mentions []string) string {
 	}
 	encoded, _ := json.Marshal(mentions)
 	return string(encoded)
+}
+
+func selectRecipients(mentions []string, indexes []int) []string {
+	selected := make(map[int]bool, len(indexes))
+	for _, index := range indexes {
+		selected[index] = true
+	}
+	var recipients []string
+	for index, mention := range mentions {
+		if selected[index] {
+			recipients = append(recipients, mention)
+		}
+	}
+	return recipients
 }

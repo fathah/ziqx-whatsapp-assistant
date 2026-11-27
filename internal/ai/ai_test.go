@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,8 +43,46 @@ func TestJevRoutesQuestionToStructuredTextProvider(t *testing.T) {
 	defer text.Close()
 	c := Client{HTTP: text.Client(), JevURL: jev.URL + "/v1/systemone", JevKey: "jev-test", JevModel: "jev-latest",
 		TextURL: text.URL + "/v1/chat/completions", TextModel: "mock", JSONMode: "json_schema"}
-	answer, err := c.Interpret(t.Context(), "What does EPF stand for?", time.Now(), "UTC", []string{"previous turn"})
+	answer, err := c.Interpret(t.Context(), "What does EPF stand for?", time.Now(), "UTC", []string{"previous turn"}, 0)
 	if err != nil || answer.Kind != group.Ask || !strings.Contains(answer.Reply, "Provident Fund") {
 		t.Fatalf("unexpected reply: %+v %v", answer, err)
+	}
+}
+
+func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) {
+	const message = "[member 1], please call [member 2] tomorrow at 4 PM"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jev":
+			var req struct {
+				Questions map[string]choiceQuestion `json:"questions"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+				!strings.Contains(req.Questions["member_1"].Instructions, "[member 1]") ||
+				!strings.Contains(req.Questions["member_2"].Instructions, "[member 2]") {
+				t.Errorf("missing individualized member questions: %v", err)
+			}
+			fmt.Fprint(w, `{"answers":{
+				"intent":{"type":"choice","choice":"one_time_reminder","confidence":1,"probabilities":{"one_time_reminder":1}},
+				"record":{"type":"choice","choice":"reminder","probabilities":{"reminder":0.6}},
+				"member_1":{"type":"choice","choice":"assignee","probabilities":{"assignee":0.96,"recipient":0.02}},
+				"member_2":{"type":"choice","choice":"context","probabilities":{"context":1}}
+			}}`)
+		case "/text":
+			content, _ := json.Marshal(map[string]string{
+				"title": "Call a group member", "remind_at": "2026-11-28 16:00",
+				"query": "unrelated extraction", "month_day": "", "time_of_day": "", "missing_schedule": "",
+			})
+			fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
+	action, err := client.Interpret(t.Context(), message, time.Now(), "UTC", nil, 2)
+	if err != nil || action.Kind != group.CreateReminder || !slices.Equal(action.Recipients, []int{0}) ||
+		action.Query != "" || action.RemindAt != "2026-11-28 16:00" {
+		t.Fatalf("unexpected action: %+v %v", action, err)
 	}
 }

@@ -53,14 +53,6 @@
       <section class="panel">
         <h2>Login verification</h2>
         <p class="muted">{{if .AuthEnabled}}Uses the separate WhatsApp Cloud API number.{{else}}WhatsApp Cloud API credentials have not been configured.{{end}}</p>
-        <form action="/settings" method="post" class="setting-form">
-          <input type="hidden" name="csrf" value="{{.CSRF}}">
-          <label for="keyword">Auth word</label>
-          <div class="inline-form">
-            <input id="keyword" name="keyword" value="{{.Keyword}}" maxlength="24" spellcheck="false" required>
-            <button name="action" value="keyword">Save</button>
-          </div>
-        </form>
       </section>
     </div>
     <section class="panel">
