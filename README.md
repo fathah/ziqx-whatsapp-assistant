@@ -4,10 +4,14 @@ Ziqxy is a single Go service for WhatsApp group tasks, private and group convers
 
 ## Deploy with Docker Compose
 
+Pushing to the `release` branch builds a Linux AMD64 and ARM64 image and publishes it to `ghcr.io/fathah/ziqx-whatsapp-assistant` with the tags `latest` and `sha-<full-commit>`.
+
 1. Copy `.env.example` to `.env`, set `ADMIN_PASSWORD`, and configure the integrations you want. Use a dedicated assistant account for linking and a different number for production login.
-2. Run `docker compose up -d --build` and check `docker compose ps`.
+2. Wait for the first release workflow to finish. For a private package, sign in on the server with `docker login ghcr.io -u <github-username>` using a classic GitHub token with `read:packages` and access to the package. Run `docker compose up -d` and check `docker compose ps`.
 3. Serve the panel over HTTPS in your reverse proxy and forward it to `127.0.0.1:8080`. Open the panel, sign in, and use **Link WhatsApp** to scan the QR through **Settings → Linked devices** on the assistant account. For a local HTTP trial only, set `ADMIN_INSECURE_HTTP=true`. Admin sessions expire 30 minutes after login.
 4. Add the assistant account to a group. Use **Approve** in the panel before giving it commands. For a group the account already belongs to, send `@ziqxy` once to discover it, then approve it and send your request again. Pending groups receive no replies and their messages do not enter assistant memory.
+
+After a release publishes, run `docker compose up -d` again to pull the updated image. Set `ASSISTANT_IMAGE` in `.env` to a specific tag or digest to deploy a fixed version.
 
 | Host listener | Purpose |
 | --- | --- |

@@ -1,7 +1,7 @@
 services:
   assistant:
-    image: ziqx-whatsapp-assistant:local
-    build: .
+    image: ${ASSISTANT_IMAGE:-ghcr.io/fathah/ziqx-whatsapp-assistant:latest}
+    pull_policy: always
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
