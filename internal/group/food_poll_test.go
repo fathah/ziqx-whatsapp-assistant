@@ -207,6 +207,47 @@ func TestFoodPollRetriesAndStaysBoundToApprovedGroup(t *testing.T) {
 	}
 }
 
+func TestManualFoodPollUsesApprovedCrewWithoutAffectingSchedule(t *testing.T) {
+	s, _, _ := testService(t)
+	ctx := t.Context()
+	const otherGroup = "200@g.us"
+	addFoodPollTestGroup(t, s, crewJID, foodPollGroup, false)
+	addFoodPollTestGroup(t, s, otherGroup, "Another group", true)
+	transport := &foodPollTestTransport{}
+	if err := s.SendTestFoodPoll(ctx, transport); !errors.Is(err, ErrFoodPollGroup) || len(transport.posts) != 0 {
+		t.Fatalf("test poll went past the group approval check: %v, %+v", err, transport.posts)
+	}
+	if err := s.SetApproval(ctx, crewJID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendTestFoodPoll(ctx, transport); !errors.Is(err, ErrFoodPollPaused) || len(transport.posts) != 0 {
+		t.Fatalf("test poll went past the pause check: %v, %+v", err, transport.posts)
+	}
+	if err := s.SetPaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if err := s.SendTestFoodPoll(ctx, transport); err != nil || len(transport.posts) != 1 {
+		t.Fatalf("could not send one test poll: %v, %+v", err, transport.posts)
+	}
+	post := transport.posts[0]
+	if post.channel != crewJID || !strings.HasPrefix(post.title, "TEST") || post.id == "" || len(post.secret) != 32 ||
+		post.closes.Before(started.Add(10*time.Minute)) || post.closes.After(time.Now().Add(10*time.Minute)) {
+		t.Fatalf("unexpected test poll: %+v", post)
+	}
+	var bound, scheduled int
+	err := s.DB.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM food_poll_group), (SELECT COUNT(*) FROM food_polls)`).Scan(&bound, &scheduled)
+	if err != nil || bound != 0 || scheduled != 0 {
+		t.Fatalf("test poll changed schedule state: %v, binding %d, scheduled polls %d", err, bound, scheduled)
+	}
+	if tracked, err := s.TracksFoodPoll(ctx, post.channel, post.id, time.Now()); err != nil || tracked {
+		t.Fatalf("would track votes in the test poll: %v, %v", tracked, err)
+	}
+}
+
 func pollTestTime(t *testing.T, location *time.Location, date, clock string) time.Time {
 	t.Helper()
 	value, err := time.ParseInLocation("2006-01-02 15:04", date+" "+clock, location)

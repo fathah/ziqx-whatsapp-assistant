@@ -67,6 +67,7 @@ type Service struct {
 	Location     *time.Location
 	ReminderCron string
 	CleanupCron  string
+	SendTestPoll func(context.Context) error
 }
 
 func (s *Service) Handler() http.Handler {
@@ -78,6 +79,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /admin.js", s.asset("admin.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("POST /logout", s.guard(s.logout))
 	mux.HandleFunc("POST /settings", s.guard(s.update))
+	if s.SendTestPoll != nil {
+		mux.HandleFunc("POST /food-polls/test", s.guard(s.testFoodPoll))
+	}
 	mux.HandleFunc("GET /pair.png", s.guard(s.qr))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -149,7 +153,7 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	s.dashboard(w, r, sess, "")
+	s.dashboard(w, r, sess, foodPollTestMessage(r.URL.Query().Get("test-poll")))
 }
 
 func (s *Service) guard(next func(http.ResponseWriter, *http.Request, session)) http.HandlerFunc {
@@ -272,6 +276,41 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, sess session) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+func (s *Service) testFoodPoll(w http.ResponseWriter, r *http.Request, _ session) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	result := "sent"
+	err := s.SendTestPoll(ctx)
+	switch {
+	case errors.Is(err, group.ErrFoodPollOffline):
+		result = "offline"
+	case errors.Is(err, group.ErrFoodPollPaused):
+		result = "paused"
+	case errors.Is(err, group.ErrFoodPollGroup):
+		result = "group"
+	case err != nil:
+		s.Log.Warn("test food poll was not confirmed", "error", err)
+		result = "unconfirmed"
+	}
+	http.Redirect(w, r, "/?test-poll="+result, http.StatusSeeOther)
+}
+
+func foodPollTestMessage(result string) string {
+	switch result {
+	case "sent":
+		return "Test poll sent to ZIQX Crew."
+	case "offline":
+		return "Connect WhatsApp to send a test poll."
+	case "paused":
+		return "Resume the assistant to send a test poll."
+	case "group":
+		return "Check that the ZIQX Crew group is approved and has a unique name among approved groups."
+	case "unconfirmed":
+		return "WhatsApp didn’t confirm the test poll. Check ZIQX Crew before trying again."
+	}
+	return ""
+}
+
 type job struct {
 	Name, Spec, Outcome string
 	Last                int64
@@ -318,7 +357,7 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request, sess session
 	}
 	s.render(w, http.StatusOK, "dashboard.html", struct {
 		State, CSRF, Message, WakeWord, Expiry string
-		Paused, AuthEnabled                    bool
+		Paused, AuthEnabled, TestPollEnabled   bool
 		Location                               *time.Location
 		Channels                               []group.Channel
 		Tasks                                  []group.Task
@@ -327,7 +366,7 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request, sess session
 		Names                                  map[string]string
 	}{
 		s.WhatsApp.State(), sess.csrf, message, s.Group.WakeWord, strconv.FormatInt(sess.expiry, 10),
-		paused, s.AuthEnabled, s.Location, channels, tasks, reminders, jobs, names,
+		paused, s.AuthEnabled, s.SendTestPoll != nil, s.Location, channels, tasks, reminders, jobs, names,
 	})
 }
 

@@ -74,7 +74,8 @@ func run(ctx context.Context, log *slog.Logger) error {
 		Log: log, Location: cfg.location, WakeWord: cfg.wakeWord, VerificationPhone: cfg.authPhone}
 	panel := &admin.Service{DB: adminDB, Group: assistant, WhatsApp: transport, AuthEnabled: cfg.authEnabled,
 		Log: log, Password: cfg.adminPassword, Secure: !cfg.adminInsecure, Location: cfg.location,
-		ReminderCron: cfg.reminderCron, CleanupCron: cfg.cleanupCron}
+		ReminderCron: cfg.reminderCron, CleanupCron: cfg.cleanupCron,
+		SendTestPoll: func(ctx context.Context) error { return assistant.SendTestFoodPoll(ctx, transport) }}
 
 	type endpoint struct {
 		name string

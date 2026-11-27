@@ -74,6 +74,16 @@
       </table></div>
       {{else}}<p class="muted">No groups yet. Add Ziqxy to a group or mention {{.WakeWord}} in an existing group to make it appear here.</p>{{end}}
     </section>
+    {{if .TestPollEnabled}}
+    <section class="panel">
+      <h2>Food polls</h2>
+      <p class="muted">Send a practice poll to ZIQX Crew. It closes in 10 minutes and its votes stay out of the daily totals.</p>
+      <form action="/food-polls/test" method="post">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button {{if or .Paused (ne .State "Connected")}}disabled{{end}}>Send test poll</button>
+      </form>
+    </section>
+    {{end}}
     <section class="panel">
       <h2>Upcoming reminders</h2>
       {{if .Reminders}}

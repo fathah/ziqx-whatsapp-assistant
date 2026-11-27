@@ -13,6 +13,12 @@ import (
 
 const foodPollGroup = "ZIQX Crew"
 
+var (
+	ErrFoodPollOffline = errors.New("WhatsApp is offline")
+	ErrFoodPollPaused  = errors.New("the assistant is paused")
+	ErrFoodPollGroup   = errors.New("no eligible approved ZIQX Crew group")
+)
+
 func FoodPollOptions() []string { return []string{"Breakfast", "Lunch", "Dinner"} }
 
 const foodPollSchema = `
@@ -66,6 +72,32 @@ type FoodPollVote struct {
 	Time                            time.Time
 	SenderTime                      int64
 	Meals                           uint8 // One bit for each meal in poll order. Zero withdraws a vote.
+}
+
+// SendTestFoodPoll uses the live transport without creating a scheduled poll or tracking its votes.
+func (s *Service) SendTestFoodPoll(ctx context.Context, transport FoodPollTransport) error {
+	s.sends.Lock()
+	defer s.sends.Unlock()
+	if !s.Sender.Ready() {
+		return ErrFoodPollOffline
+	}
+	paused, err := s.IsPaused(ctx)
+	if err != nil {
+		return err
+	}
+	if paused {
+		return ErrFoodPollPaused
+	}
+	channel, err := s.foodPollChannel(ctx)
+	if err != nil {
+		return err
+	}
+	if channel == "" {
+		return ErrFoodPollGroup
+	}
+	secret := make([]byte, 32)
+	rand.Read(secret)
+	return transport.SendFoodPoll(ctx, channel, foodPollGroup, s.Sender.NewMessageID(), "TEST — Food poll (practice only)", time.Now().Add(10*time.Minute), secret)
 }
 
 func (s *Service) TracksFoodPoll(ctx context.Context, channel, id string, sentAt time.Time) (bool, error) {
@@ -145,6 +177,10 @@ func (s *Service) FoodPolls(ctx context.Context, transport FoodPollTransport, no
 	}
 	channel, err := s.foodPollChannel(ctx)
 	if err != nil || channel == "" {
+		return err
+	}
+	// Keep the schedule tied to its original approved group even if another group takes its name.
+	if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO food_poll_group (id, channel) VALUES (1, ?)`, channel); err != nil {
 		return err
 	}
 	if now.Before(reminderTime) {
@@ -231,21 +267,12 @@ func (s *Service) foodPollResultText(ctx context.Context, channel, pollID string
 	return text.String(), rows.Err()
 }
 
-// Bind the automation to the first unambiguous approved group. A later group with
-// the same display name must not inherit the original group's automation.
 func (s *Service) foodPollChannel(ctx context.Context) (string, error) {
-	if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO food_poll_group (id, channel)
-		SELECT 1, MIN(jid) FROM channels
-		WHERE name=? AND approved=1 AND present=1 AND personal=0 AND jid LIKE '%@g.us'
-		HAVING COUNT(*)=1`, foodPollGroup); err != nil {
-		return "", err
-	}
 	var channel string
-	err := s.DB.QueryRowContext(ctx, `SELECT c.jid FROM food_poll_group f JOIN channels c ON c.jid=f.channel
-		WHERE c.name=? AND c.approved=1 AND c.present=1`, foodPollGroup).Scan(&channel)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	err := s.DB.QueryRowContext(ctx, `SELECT CASE WHEN COUNT(*)=1 THEN MIN(c.jid) ELSE '' END
+		FROM channels c LEFT JOIN food_poll_group f ON f.id=1
+		WHERE c.name=? AND c.approved=1 AND c.present=1 AND c.personal=0 AND c.jid LIKE '%@g.us'
+		AND (f.channel IS NULL OR f.channel=c.jid)`, foodPollGroup).Scan(&channel)
 	return channel, err
 }
 

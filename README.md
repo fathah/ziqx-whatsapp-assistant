@@ -38,6 +38,8 @@ Approve the group named **ZIQX Crew** in the admin panel. The scheduler binds to
 
 At 11:30 AM, the assistant sends one group reminder tagging current members who voted in any of its food polls from the previous four calendar days and have yet to vote today. The poll closes at noon. The bot posts the food date and weekday with separate Breakfast, Lunch, and Dinner totals from votes stamped before noon. All times use `TIMEZONE`, which defaults to Asia/Kolkata. Polls and votes persist across restarts. After reconnecting, the bot can post the poll before 11:30 AM, retry a reminder before noon, and post the totals later that day once WhatsApp has finished replaying missed messages.
 
+To test the WhatsApp poll in production, open **Food polls → Send test poll** in the admin dashboard while WhatsApp is connected and the assistant is running. It sends a poll marked **TEST** to the approved ZIQX Crew group at any time. Members can try voting before it closes after 10 minutes. The test poll is independent of the daily schedule, reminders, and totals.
+
 ### Explicit commands
 
 Prefix these with the wake word. They work without AI keys.

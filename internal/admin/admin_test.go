@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -34,9 +35,11 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer groupDB.Close()
+	testPolls := 0
 	s := &Service{DB: adminDB, Group: &group.Service{DB: groupDB, WakeWord: "@ziqxy"},
 		Location: time.UTC, WhatsApp: offlineWhatsApp{}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Password: "admin-pass-for-tests", Secure: true}
+		Password: "admin-pass-for-tests", Secure: true,
+		SendTestPoll: func(context.Context) error { testPolls++; return nil }}
 	handler := s.Handler()
 	request := func(method, target string, values url.Values, cookie *http.Cookie) *httptest.ResponseRecorder {
 		t.Helper()
@@ -79,6 +82,22 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 	}
 	if strings.Contains(page.Body.String(), "Login verification") {
 		t.Fatal("dashboard shows login verification while it is disabled")
+	}
+	if !strings.Contains(page.Body.String(), "Send test poll") {
+		t.Fatal("dashboard does not show the test poll control")
+	}
+	if res := request("POST", "/food-polls/test", url.Values{"csrf": {match[1]}}, nil); res.Code != http.StatusSeeOther || testPolls != 0 {
+		t.Fatalf("unauthenticated request triggered a test poll: status %d, sends %d", res.Code, testPolls)
+	}
+	if res := request("POST", "/food-polls/test", nil, cookie); res.Code != http.StatusForbidden || testPolls != 0 {
+		t.Fatalf("request without CSRF triggered a test poll: status %d, sends %d", res.Code, testPolls)
+	}
+	res := request("POST", "/food-polls/test", url.Values{"csrf": {match[1]}}, cookie)
+	if res.Code != http.StatusSeeOther || testPolls != 1 || res.Header().Get("Location") != "/?test-poll=sent" {
+		t.Fatalf("test poll request returned %d, location %q, sends %d", res.Code, res.Header().Get("Location"), testPolls)
+	}
+	if result := request("GET", res.Header().Get("Location"), nil, cookie); !strings.Contains(result.Body.String(), "Test poll sent to ZIQX Crew.") || testPolls != 1 {
+		t.Fatalf("result page did not confirm the test poll or sent another poll: status %d, sends %d", result.Code, testPolls)
 	}
 	form := url.Values{"action": {"pause"}}
 	if bad := request("POST", "/settings", form, cookie); bad.Code != http.StatusForbidden {
