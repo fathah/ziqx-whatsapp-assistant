@@ -155,7 +155,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 
 	var workers sync.WaitGroup
 	workers.Go(func() { assistant.Run(ctx) })
-	workers.Go(func() { transport.Run(ctx, assistant) })
+	workers.Go(func() { transport.Run(ctx, assistant, cfg.authCallback) })
 	scheduler.Start()
 
 	var result error

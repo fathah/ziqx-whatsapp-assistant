@@ -63,7 +63,13 @@ Task and reminder IDs belong to the group. Dates use `TIMEZONE`, which defaults 
 
 Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.typesafe.ai/api/system-one). Jev produces typed choices for intent and payment classification. Set `TEXT_API_BASE_URL` to the base path before `/chat/completions`, plus `TEXT_API_MODEL` and the provider's API key if required. The text provider returns structured JSON for task fields and answers. Use `TEXT_API_JSON_MODE=json_object` if the endpoint supports JSON mode without JSON Schema. Group members’ text is sent only on an addressed request. The Go service controls which operations are available and validates every action before execution. Neither provider receives verification data or access to shell, SQL, or cron execution.
 
-## Optional Ziqx Auth integration
+## Optional Ziqx Auth callback
+
+Set `ZAUTH_CALLBACK_ENDPOINT` and `WHATSAPP_AUTH_BOT_TOKEN` in `.env` and restart the service with the updated environment. Send the code as a private text to the linked assistant account. The full message must start with `ZAUTH` and be exactly 17 characters, including the 12-character code after the prefix. A wake word is unnecessary.
+
+The assistant sends `POST` to `ZAUTH_CALLBACK_ENDPOINT` with `Authorization: Bearer <WHATSAPP_AUTH_BOT_TOKEN>` and `Content-Type: application/json`. The JSON contains the full message and the sender's international phone number, for example `{"authCode":"ZAUTHAB12CD34EF56","phone":"+12025550123"}`. The callback is enabled by those two variables and uses the linked WhatsApp connection.
+
+## Optional Ziqx Auth verification API
 
 Login verification is off by default. It uses a separate WhatsApp Business number and keeps working when the assistant account is offline.
 

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ziqx/whatsapp-assistant/internal/auth"
 	"ziqx/whatsapp-assistant/internal/group"
 	"ziqx/whatsapp-assistant/internal/sqlite"
 
@@ -127,9 +128,9 @@ func (a *Adapter) Send(ctx context.Context, channel, id, text string, mentions [
 	return nil
 }
 
-func (a *Adapter) Run(ctx context.Context, receiver Receiver) {
+func (a *Adapter) Run(ctx context.Context, receiver Receiver, authCallback *auth.Callback) {
 	for ctx.Err() == nil {
-		err := a.runStore(ctx, receiver)
+		err := a.runStore(ctx, receiver, authCallback)
 		if ctx.Err() != nil {
 			return
 		}
@@ -141,7 +142,7 @@ func (a *Adapter) Run(ctx context.Context, receiver Receiver) {
 	}
 }
 
-func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
+func (a *Adapter) runStore(ctx context.Context, receiver Receiver, authCallback *auth.Callback) error {
 	dsn, err := sqlite.DSN(a.path)
 	if err != nil {
 		return err
@@ -216,6 +217,12 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver) error {
 						return false
 					}
 					return true
+				}
+				if matched, err := forwardAuthCode(ctx, authCallback, e, client.Store.GetAltJID); matched {
+					if err != nil {
+						a.log.Warn("WhatsApp auth callback failed", "error", err)
+					}
+					return err == nil
 				}
 				message, ok := a.inbound(e, ownPhone, ownLID)
 				if !ok {
@@ -353,10 +360,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		return group.Message{}, false
 	}
 	extended := event.Message.GetExtendedTextMessage()
-	original := event.Message.GetConversation()
-	if original == "" {
-		original = extended.GetText()
-	}
+	original := textBody(event.Message)
 	if strings.TrimSpace(original) == "" {
 		return group.Message{}, false
 	}
@@ -400,6 +404,13 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
 		Original: original, Body: strings.TrimRight(strings.TrimLeft(strings.TrimSpace(body), " ,.!?:;"), " ,.!:;"), Mentions: mentions, Personal: personal,
 	}, true
+}
+
+func textBody(message *waE2E.Message) string {
+	if text := message.GetConversation(); text != "" {
+		return text
+	}
+	return message.GetExtendedTextMessage().GetText()
 }
 
 func replaceMention(body string, pattern *regexp.Regexp, replacement string) (string, bool) {

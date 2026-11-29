@@ -33,3 +33,23 @@ func TestVerificationRequiresOptIn(t *testing.T) {
 		t.Fatal("explicit opt-in did not activate the configured verification endpoints")
 	}
 }
+
+func TestAuthCallbackConfiguration(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("ADMIN_PASSWORD", "test-admin-password")
+	t.Setenv("AUTH_ENABLED", "false")
+	t.Setenv("ZAUTH_CALLBACK_ENDPOINT", "")
+	t.Setenv("WHATSAPP_AUTH_BOT_TOKEN", "")
+
+	if cfg, err := loadConfig(); err != nil || cfg.authCallback != nil {
+		t.Fatalf("callback should be disabled without configuration: %v", err)
+	}
+	t.Setenv("ZAUTH_CALLBACK_ENDPOINT", "https://example.com/auth/whatsapp")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("callback configuration accepted a missing token")
+	}
+	t.Setenv("WHATSAPP_AUTH_BOT_TOKEN", "test-token")
+	if cfg, err := loadConfig(); err != nil || cfg.authCallback == nil || cfg.authEnabled {
+		t.Fatalf("callback should work independently of the verification API: %v", err)
+	}
+}

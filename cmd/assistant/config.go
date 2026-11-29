@@ -28,6 +28,7 @@ type config struct {
 	authAPIKey, authPhone, phoneID      string
 	authKeyword                         string
 	businessID, appSecret, webhookToken string
+	authCallback                        *auth.Callback
 	interpreter                         group.Interpreter
 }
 
@@ -84,6 +85,17 @@ func loadConfig() (config, error) {
 			!digitsOnly.MatchString(cfg.businessID) || cfg.appSecret == "" || cfg.webhookToken == "" {
 			return cfg, errors.New("verification needs AUTH_API_TOKEN (at least 32 characters), AUTH_WHATSAPP_PHONE, META_PHONE_NUMBER_ID, META_WABA_ID, META_APP_SECRET, and META_WEBHOOK_VERIFY_TOKEN")
 		}
+	}
+
+	callbackURL, callbackToken := env("ZAUTH_CALLBACK_ENDPOINT", ""), env("WHATSAPP_AUTH_BOT_TOKEN", "")
+	if (callbackURL == "") != (callbackToken == "") {
+		return cfg, errors.New("set ZAUTH_CALLBACK_ENDPOINT and WHATSAPP_AUTH_BOT_TOKEN together")
+	}
+	if callbackURL != "" {
+		if err := validateURL(callbackURL); err != nil {
+			return cfg, fmt.Errorf("ZAUTH_CALLBACK_ENDPOINT: %w", err)
+		}
+		cfg.authCallback = auth.NewCallback(callbackURL, callbackToken)
 	}
 
 	jevKey := env("TYPESAFE_API_KEY", "")
