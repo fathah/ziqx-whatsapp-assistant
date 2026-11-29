@@ -69,6 +69,16 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	default:
 		text = fmt.Sprintf("Hey, quick reminder about %s (%s).", title, label)
 	}
+	if taskID.Valid {
+		// Save the link before sending so a quick reaction or a retried send resolves to the same task.
+		if _, err := s.DB.ExecContext(ctx, `INSERT INTO task_messages (channel, message_id, task_id, reminder)
+			VALUES (?, ?, ?, 1) ON CONFLICT(channel, message_id) DO NOTHING`, channel, messageID, taskID.Int64); err != nil {
+			return false, err
+		}
+		if len(mentions) > 0 {
+			text += "\nReply “done” or react ✅ when it’s finished."
+		}
+	}
 	sent := s.deliver(ctx, channel, messageID, text, mentions)
 	if ctx.Err() != nil {
 		return false, ctx.Err()

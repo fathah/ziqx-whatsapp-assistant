@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -40,5 +41,49 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 	event.Message.ExtendedTextMessage.ContextInfo.MentionedJID = []string{"12345678@lid"}
 	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "change task #1 from [member 1] to a group member" || len(message.Mentions) != 1 {
 		t.Fatalf("typed marker became a native tag: %+v %v", message, ok)
+	}
+}
+
+func TestNativeTaskCompletionTarget(t *testing.T) {
+	botPhone := types.NewJID("919000000001", types.DefaultUserServer)
+	botLID := types.NewJID("111", types.HiddenUserServer)
+	chat := types.NewJID("123", types.GroupServer)
+	info := types.MessageInfo{MessageSource: types.MessageSource{
+		Chat: chat, Sender: types.NewJID("222", types.HiddenUserServer),
+		SenderAlt: types.NewJID("919000000002", types.DefaultUserServer), IsGroup: true,
+	}, ID: "incoming", Timestamp: time.Now()}
+	quote := func(text, author, remote string) *waE2E.Message {
+		return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text),
+			ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("target"), Participant: proto.String(author), RemoteJID: proto.String(remote)}}}
+	}
+	react := func(text, author, remote string, fromMe bool) *waE2E.Message {
+		return &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Text: proto.String(text), Key: &waCommon.MessageKey{
+			ID: proto.String("target"), Participant: proto.String(author), RemoteJID: proto.String(remote), FromMe: proto.Bool(fromMe)}}}
+	}
+	for _, tc := range []struct {
+		name     string
+		message  *waE2E.Message
+		accept   bool
+		reaction bool
+	}{
+		{"quoted done", quote("Done!", botPhone.String(), ""), true, false},
+		{"done as a question", quote("done?", botPhone.String(), ""), false, false},
+		{"plain done", &waE2E.Message{Conversation: proto.String("done")}, false, false},
+		{"quoted member", quote("done", info.Sender.String(), ""), false, false},
+		{"cross-group quote", quote("done", botPhone.String(), "999@g.us"), false, false},
+		{"check reaction", react("✅", botLID.String(), chat.String(), false), true, true},
+		{"thumbs up", react("👍", botLID.String(), chat.String(), false), false, false},
+		{"removed reaction", react("", botLID.String(), chat.String(), false), false, false},
+		{"reaction on own message", react("✅", botLID.String(), chat.String(), true), false, false},
+		{"reaction on another chat", react("✅", botLID.String(), "999@g.us", false), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := &events.Message{Info: info, Message: tc.message}
+			got, ok := taskCompletionEvent(event, botPhone, botLID)
+			if ok != tc.accept || ok && (got.TargetID != "target" || got.Channel != chat.String() || got.Sender != info.Sender.String() ||
+				got.SenderAlt != info.SenderAlt.String() || got.Reaction != tc.reaction) {
+				t.Fatalf("unexpected completion event: %+v (%v)", got, ok)
+			}
+		})
 	}
 }

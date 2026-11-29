@@ -100,6 +100,10 @@ func (s *Service) SetApproval(ctx context.Context, jid string, approved bool) er
 }
 
 func clearPending(ctx context.Context, tx *sql.Tx, jid string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_completion_events WHERE inbox_seq IN
+		(SELECT seq FROM inbox WHERE channel=? AND body IS NOT NULL)`, jid); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, reply=NULL, retry_at=NULL
 		WHERE channel=? AND (body IS NOT NULL OR reply IS NOT NULL)`, jid)
 	return err

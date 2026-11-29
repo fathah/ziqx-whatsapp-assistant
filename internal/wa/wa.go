@@ -28,6 +28,7 @@ import (
 type Receiver interface {
 	authReplyQueue
 	Enqueue(context.Context, group.Message) error
+	EnqueueTaskCompletion(context.Context, group.TaskCompletion) error
 	ObserveGroup(context.Context, string, string, bool) error
 	BindAccount(context.Context, string) error
 	TracksFoodPoll(context.Context, string, string, time.Time) (bool, error)
@@ -222,6 +223,12 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver, authCallback 
 				if matched, err := forwardAuthCode(ctx, authCallback, receiver, e, client.Store.GetAltJID); matched {
 					if err != nil {
 						a.log.Warn("WhatsApp auth callback failed", "error", err)
+					}
+					return err == nil
+				}
+				if matched, err := receiveTaskCompletion(ctx, client, receiver, e, ownPhone, client.Store.GetLID().ToNonAD()); matched {
+					if err != nil {
+						a.log.Warn("task completion could not be saved", "error", err)
 					}
 					return err == nil
 				}

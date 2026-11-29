@@ -10,7 +10,7 @@ import (
 
 func (s *Service) memory(ctx context.Context, tx *sql.Tx, channel, query string, current int64) (string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT received_at, memory FROM inbox
-		WHERE channel=? AND seq<? AND (?='' OR instr(lower(memory), lower(?))>0)
+		WHERE channel=? AND seq<? AND memory<>'' AND (?='' OR instr(lower(memory), lower(?))>0)
 		ORDER BY seq DESC LIMIT 5`, channel, current, query, query)
 	if err != nil {
 		return "", err

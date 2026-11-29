@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
     id INTEGER PRIMARY KEY CHECK (id=1),
     phone TEXT NOT NULL
 );
-` + foodPollSchema + authReplySchema
+` + foodPollSchema + authReplySchema + taskCompletionSchema
 
 type Sender interface {
 	Ready() bool
@@ -293,14 +293,16 @@ func (s *Service) help() string {
 }
 
 func (s *Service) process(ctx context.Context) (bool, error) {
-	var seq, received int64
-	var channel, body, storedMentions string
+	var seq, received, completionID int64
+	var channel, body, storedMentions, sender, senderAlt string
 	var personal bool
-	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal
+	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal,
+		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,'')
 		FROM inbox i JOIN channels c ON i.channel=c.jid
+		LEFT JOIN task_completion_events e ON i.seq=e.inbox_seq
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
-		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal)
+		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -308,38 +310,44 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	var history []string
-	if s.AI != nil && len(body) <= 8000 && !strings.HasPrefix(strings.ToLower(body), "/task ") {
-		history, err = s.recentContext(ctx, channel, seq)
-		if err != nil {
+	var action Action
+	var output string
+	var assignees []string
+	var reminder int64
+	now := time.Now()
+	if completionID == 0 {
+		var history []string
+		if s.AI != nil && len(body) <= 8000 && !strings.HasPrefix(strings.ToLower(body), "/task ") {
+			history, err = s.recentContext(ctx, channel, seq)
+			if err != nil {
+				return false, err
+			}
+		}
+		var mentions []string
+		if err := json.Unmarshal([]byte(storedMentions), &mentions); err != nil {
 			return false, err
 		}
-	}
-	var mentions []string
-	if err := json.Unmarshal([]byte(storedMentions), &mentions); err != nil {
-		return false, err
-	}
-	if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
-		body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
-	}
-	action, output := s.interpret(ctx, body, time.Unix(received, 0), history, len(mentions))
-	assignees := selectRecipients(mentions, action.Recipients)
-	now := time.Now()
-	var reminder int64
-	if personal && action.Kind != "" && action.Kind != Memory {
-		output = "I keep tasks and reminders in the group where they were added."
-	}
-	if output == "" && action.Kind != "" {
-		if action.Kind == Create && len(assignees) > 0 {
-			action.Kind = CreateReminder
-			tomorrow := now.In(s.Location).AddDate(0, 0, 1)
-			action.RemindAt = tomorrow.Format("2006-01-02") + " 09:00"
+		if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
+			body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
 		}
-		action, reminder, err = action.validate(now, s.Location)
-		if errors.Is(err, ErrUnclear) {
-			output = "I couldn’t save that. Try it with a short title or the task number."
-		} else if err != nil {
-			output = err.Error()
+		action, output = s.interpret(ctx, body, time.Unix(received, 0), history, len(mentions))
+		now = time.Now()
+		assignees = selectRecipients(mentions, action.Recipients)
+		if personal && action.Kind != "" && action.Kind != Memory {
+			output = "I keep tasks and reminders in the group where they were added."
+		}
+		if output == "" && action.Kind != "" {
+			if action.Kind == Create && len(assignees) > 0 {
+				action.Kind = CreateReminder
+				tomorrow := now.In(s.Location).AddDate(0, 0, 1)
+				action.RemindAt = tomorrow.Format("2006-01-02") + " 09:00"
+			}
+			action, reminder, err = action.validate(now, s.Location)
+			if errors.Is(err, ErrUnclear) {
+				output = "I couldn’t save that. Try it with a short title or the task number."
+			} else if err != nil {
+				output = err.Error()
+			}
 		}
 	}
 
@@ -360,15 +368,30 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	if err != nil || !approved {
 		return false, err
 	}
-	var reply, replyID any
-	if output == "" && action.Kind != "" {
-		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, encodeMentions(assignees))
+	var linkedID string
+	if completionID != 0 {
+		output, err = s.completeFromTaskMessage(ctx, tx, channel, sender, senderAlt, completionID, now.Unix())
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_completion_events WHERE inbox_seq=?`, seq); err != nil {
+			return false, err
+		}
+	} else if output == "" && action.Kind != "" {
+		if action.Kind == Create || action.Kind == CreateReminder || action.Kind == Reassign {
+			linkedID = s.Sender.NewMessageID()
+		}
+		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, encodeMentions(assignees), linkedID)
 		if err != nil {
 			return false, err
 		}
 	}
+	var reply, replyID any
 	if output != "" {
-		reply, replyID = output, s.Sender.NewMessageID()
+		if linkedID == "" {
+			linkedID = s.Sender.NewMessageID()
+		}
+		reply, replyID = output, linkedID
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, answer_text=?, reply_id=?, retry_at=? WHERE seq=?`,
 		now.Unix(), reply, reply, replyID, now.Unix(), seq)
@@ -378,7 +401,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	return true, tx.Commit()
 }
 
-func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, assignees string) (string, error) {
+func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, assignees, replyID string) (string, error) {
 	audience := "everyone"
 	if assignees != "[]" {
 		audience = "the tagged folks"
@@ -391,10 +414,17 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 			return "", err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO tasks (channel, id, title, assignees, payment) VALUES (?, ?, ?, ?, ?)`, channel, id, a.Title, assignees, a.Payment)
+		if err == nil {
+			err = linkTaskReply(ctx, tx, channel, replyID, id)
+		}
 		if err == nil && reminder > 0 {
 			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64: id, Valid: true}, Title: a.Title, DueAt: reminder, Assignees: assignees, Payment: a.Payment})
 		}
-		return fmt.Sprintf("Got it, added #%d for %s · %s%s", id, audience, a.Title, s.reminderText(reminder)), err
+		text := fmt.Sprintf("Got it, added #%d for %s · %s%s", id, audience, a.Title, s.reminderText(reminder))
+		if assignees != "[]" {
+			text += "\nReply “done” here when it’s finished."
+		}
+		return text, err
 	case AnnualReminder, OneTimeReminder:
 		id, err := s.putReminder(ctx, tx, channel, Reminder{Title: a.Title, DueAt: reminder, AnnualDay: a.MonthDay, AnnualTime: a.TimeOfDay, Assignees: assignees, Payment: a.Payment})
 		repeat := ""
@@ -426,19 +456,12 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE reminders SET assignees=? WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND sent_at IS NULL`,
 			assignees, channel, a.TaskID)
+		if err == nil {
+			err = linkTaskReply(ctx, tx, channel, replyID, a.TaskID)
+		}
 		return fmt.Sprintf("Done, task #%d is for %s now.", a.TaskID, audience), err
 	case Complete:
-		result, err := tx.ExecContext(ctx, `UPDATE tasks SET completed_at=? WHERE channel=? AND id=? AND completed_at IS NULL`,
-			now, channel, a.TaskID)
-		if err != nil {
-			return "", err
-		}
-		count, err := result.RowsAffected()
-		if count == 0 || err != nil {
-			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE reminders SET cancelled_at=?, retry_at=NULL WHERE channel=? AND task_id=?`, now, channel, a.TaskID)
-		return fmt.Sprintf("Nice, marked #%d done.", a.TaskID), err
+		return completeTask(ctx, tx, channel, a.TaskID, now)
 	case CancelReminder:
 		result, err := tx.ExecContext(ctx, `UPDATE reminders SET cancelled_at=?, retry_at=NULL
 			WHERE channel=? AND id=? AND task_id IS NULL AND cancelled_at IS NULL AND retry_at IS NOT NULL`, now, channel, a.TaskID)

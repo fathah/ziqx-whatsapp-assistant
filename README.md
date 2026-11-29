@@ -26,11 +26,12 @@ Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp men
 - Tasks and reminders are for everyone in the group by default. Jev uses native WhatsApp mentions to distinguish assignees and reminder recipients from people mentioned in context.
 - `BSNL WiFi is due, @Althaf @ziqxy` assigns the task to Althaf when his tag is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the group and asks if they paid it.
 - `@ziqxy change task #1 to @Althaf` reassigns the task and updates its pending reminder. Use a native WhatsApp tag or say `to everyone`.
+- To finish an assigned task, use WhatsApp **Reply** on the bot’s task confirmation or reminder and send `done`. The assignee can also react to the bot’s task reminder with ✅. Both shortcuts stop pending reminders and work without AI. Earlier task confirmations can still use `@ziqxy /task done ID` or the shortcut on a task reminder.
 - `@ziqxy remind us about abc.com renewal every year on November 20th` schedules a yearly reminder. Calendar dates without a stated time for annual reminders use 9:00 AM. Yearly reminders keep their original timezone. A missed reminder is sent after reconnecting, and multiple missed yearly occurrences produce one catch-up.
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
 
-The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. Reactions, edits, and non-text messages do not trigger assistant commands. The stored assistant data is bound to the linked assistant account.
+The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
 
 ### ZIQX Crew food polls
 
