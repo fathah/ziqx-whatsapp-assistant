@@ -359,12 +359,13 @@ func mentionable(jid types.JID) bool {
 }
 
 var typedMentionMarker = regexp.MustCompile(`(?i)\[(?:member [0-9]+|mentioned person)\]`)
+var numericMention = regexp.MustCompile(`@[0-9]+\b`)
 
 func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (group.Message, bool) {
 	info := event.Info
 	personal := !info.IsGroup
 	if info.IsFromMe || event.IsEdit || personal && (!mentionable(info.Chat) || !mentionable(info.Sender) || info.Chat.ToNonAD() != info.Sender.ToNonAD()) ||
-		!personal && info.Chat.Server != types.GroupServer {
+		!personal && (info.Chat.Server != types.GroupServer || !mentionable(info.Sender)) {
 		return group.Message{}, false
 	}
 	extended := event.Message.GetExtendedTextMessage()
@@ -408,9 +409,17 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		sender = chat
 		mentions = nil
 	}
+	body = strings.TrimRight(strings.TrimLeft(strings.TrimSpace(body), " ,.!?:;"), " ,.!:;")
+	var quotedTask string
+	if !personal && group.UsesQuotedTask(body) {
+		quote := extended.GetContextInfo()
+		if remote := quote.GetRemoteJID(); quote.GetStanzaID() != "" && (remote == "" || remote == chat.String()) {
+			quotedTask = strings.TrimSpace(numericMention.ReplaceAllString(textBody(quote.GetQuotedMessage()), "a group member"))
+		}
+	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
-		Original: original, Body: strings.TrimRight(strings.TrimLeft(strings.TrimSpace(body), " ,.!?:;"), " ,.!:;"), Mentions: mentions, Personal: personal,
+		Original: original, Body: body, QuotedTask: quotedTask, Mentions: mentions, Personal: personal,
 	}, true
 }
 

@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS inbox (
 CREATE INDEX IF NOT EXISTS inbox_context ON inbox (channel, seq);
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (seq) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_replies ON inbox (retry_at) WHERE reply IS NOT NULL;
+CREATE TABLE IF NOT EXISTS inbox_task_quotes (
+    inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq),
+    text TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
@@ -104,6 +108,7 @@ type Service struct {
 
 type Message struct {
 	Channel, Sender, ID, Body, Original string
+	QuotedTask                          string
 	Time                                time.Time
 	Mentions                            []string
 	Personal                            bool
@@ -134,12 +139,22 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid, personal, approved) VALUES (?, ?, ?)`, m.Channel, m.Personal, m.Personal); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `
+	var seq int64
+	err = tx.QueryRowContext(ctx, `
 		INSERT INTO inbox (channel, sender, message_id, body, memory, context_text, assignees, received_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM channels WHERE jid=? AND approved=1 AND present=1 AND personal=? AND approved_since<=?)
-		ON CONFLICT(channel, sender, message_id) DO NOTHING`,
-		m.Channel, m.Sender, m.ID, pending, m.Original, m.Body, encodeMentions(m.Mentions), m.Time.Unix(), m.Channel, m.Personal, m.Time.Unix()); err != nil {
+		ON CONFLICT(channel, sender, message_id) DO NOTHING RETURNING seq`,
+		m.Channel, m.Sender, m.ID, pending, m.Original, m.Body, encodeMentions(m.Mentions), m.Time.Unix(), m.Channel, m.Personal, m.Time.Unix()).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return tx.Commit()
+	}
+	if err != nil {
 		return err
+	}
+	if m.QuotedTask != "" && !m.Personal && pending != nil && UsesQuotedTask(m.Body) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_task_quotes (inbox_seq, text) VALUES (?, substr(?, 1, 500))`, seq, m.QuotedTask); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -221,7 +236,7 @@ func (s *Service) work(ctx context.Context, name string, next func(context.Conte
 	}
 }
 
-func (s *Service) interpret(ctx context.Context, body string, now time.Time, history []string, mentionCount int) (Action, string) {
+func (s *Service) interpret(ctx context.Context, body, quotedTask string, now time.Time, history []string, mentionCount int) (Action, string) {
 	if len(body) > 8000 {
 		return Action{}, ""
 	}
@@ -253,7 +268,7 @@ func (s *Service) interpret(ctx context.Context, body string, now time.Time, his
 	if s.AI == nil {
 		return Action{}, "I need my AI connected before I can answer that."
 	}
-	a, err := s.AI.Interpret(ctx, body, now.In(s.Location), s.Location.String(), history, mentionCount)
+	a, err := s.AI.Interpret(ctx, body, quotedTask, now.In(s.Location), s.Location.String(), history, mentionCount)
 	switch {
 	case errors.Is(err, ErrNoAction):
 		return Action{}, ""
@@ -294,15 +309,16 @@ func (s *Service) help() string {
 
 func (s *Service) process(ctx context.Context) (bool, error) {
 	var seq, received, completionID int64
-	var channel, body, storedMentions, sender, senderAlt string
+	var channel, body, storedMentions, sender, senderAlt, quotedTask string
 	var personal bool
 	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal,
-		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,'')
+		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,'')
 		FROM inbox i JOIN channels c ON i.channel=c.jid
 		LEFT JOIN task_completion_events e ON i.seq=e.inbox_seq
+		LEFT JOIN inbox_task_quotes q ON i.seq=q.inbox_seq
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
-		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt)
+		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt, &quotedTask)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -330,9 +346,13 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
 			body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
 		}
-		action, output = s.interpret(ctx, body, time.Unix(received, 0), history, len(mentions))
+		action, output = s.interpret(ctx, body, quotedTask, time.Unix(received, 0), history, len(mentions))
 		now = time.Now()
-		assignees = selectRecipients(mentions, action.Recipients)
+		if action.AssignToSender {
+			assignees = []string{sender}
+		} else {
+			assignees = selectRecipients(mentions, action.Recipients)
+		}
 		if personal && action.Kind != "" && action.Kind != Memory {
 			output = "I keep tasks and reminders in the group where they were added."
 		}
@@ -393,6 +413,11 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		}
 		reply, replyID = output, linkedID
 	}
+	if quotedTask != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_task_quotes WHERE inbox_seq=?`, seq); err != nil {
+			return false, err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, answer_text=?, reply_id=?, retry_at=? WHERE seq=?`,
 		now.Unix(), reply, reply, replyID, now.Unix(), seq)
 	if err != nil {
@@ -405,6 +430,9 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 	audience := "everyone"
 	if assignees != "[]" {
 		audience = "the tagged folks"
+	}
+	if a.AssignToSender {
+		audience = "you"
 	}
 	switch a.Kind {
 	case Create, CreateReminder:

@@ -43,7 +43,7 @@ func TestJevRoutesQuestionToStructuredTextProvider(t *testing.T) {
 	defer text.Close()
 	c := Client{HTTP: text.Client(), JevURL: jev.URL + "/v1/systemone", JevKey: "jev-test", JevModel: "jev-latest",
 		TextURL: text.URL + "/v1/chat/completions", TextModel: "mock", JSONMode: "json_schema"}
-	answer, err := c.Interpret(t.Context(), "What does EPF stand for?", time.Now(), "UTC", []string{"previous turn"}, 0)
+	answer, err := c.Interpret(t.Context(), "What does EPF stand for?", "", time.Now(), "UTC", []string{"previous turn"}, 0)
 	if err != nil || answer.Kind != group.Ask || !strings.Contains(answer.Reply, "Provident Fund") {
 		t.Fatalf("unexpected reply: %+v %v", answer, err)
 	}
@@ -80,7 +80,7 @@ func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) 
 	}))
 	defer server.Close()
 	client := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
-	action, err := client.Interpret(t.Context(), message, time.Now(), "UTC", nil, 2)
+	action, err := client.Interpret(t.Context(), message, "", time.Now(), "UTC", nil, 2)
 	if err != nil || action.Kind != group.CreateReminder || !slices.Equal(action.Recipients, []int{0}) ||
 		action.Query != "" || action.RemindAt != "2026-11-28 16:00" {
 		t.Fatalf("unexpected action: %+v %v", action, err)
@@ -117,9 +117,68 @@ func TestUncertainIntentUsesReplyOnly(t *testing.T) {
 			}))
 			defer server.Close()
 			c := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
-			got, err := c.Interpret(t.Context(), tc.text, time.Now(), "UTC", []string{"same group context"}, 0)
+			got, err := c.Interpret(t.Context(), tc.text, "", time.Now(), "UTC", []string{"same group context"}, 0)
 			if err != nil || got.Kind != group.Chat || got.TaskID != 0 || got.Reply != tc.answer {
 				t.Fatalf("unexpected reply: %+v (%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestJevSelfReminderBecomesTrackedTask(t *testing.T) {
+	const (
+		direct = "remind me to send the invoice tomorrow at 9am"
+		refers = "remind me to do this tomorrow at 9am"
+		quote  = "Could someone send the invoice?"
+	)
+	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.FixedZone("IST", 19800))
+	for _, tc := range []struct {
+		name, message, quoted, intent string
+		wantClarification             bool
+	}{
+		{"named task", direct, "", "self_reminder", false},
+		{"same-chat quote", refers, quote, "self_reminder", false},
+		{"ordinary reminder route", direct, "", "one_time_reminder", false},
+		{"missing task", refers, "", "self_reminder", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/jev" {
+					var req struct {
+						State     map[string]string         `json:"state"`
+						Questions map[string]choiceQuestion `json:"questions"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.State["message"] != tc.message ||
+						req.Questions["intent"].Criteria[selfReminder] == "" || len(req.State) != 1 {
+						t.Errorf("unexpected Jev request: %+v, %v", req, err)
+					}
+					fmt.Fprintf(w, `{"answers":{"intent":{"type":"choice","choice":%q,"confidence":0.95,"probabilities":{%q:0.98}}}}`, tc.intent, tc.intent)
+					return
+				}
+				if tc.wantClarification {
+					t.Error("asked the text provider to invent an unspecified task")
+				}
+				var req struct {
+					Messages []chatMessage `json:"messages"`
+				}
+				var inputs map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 ||
+					json.Unmarshal([]byte(req.Messages[1].Content), &inputs) != nil || inputs["intent"] != "create_reminder" ||
+					inputs["quoted_task"] != tc.quoted || inputs["message"] != tc.message || inputs["timezone"] != "Asia/Kolkata" {
+					t.Errorf("unexpected task extraction input: %+v (%v)", inputs, err)
+				}
+				fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"title\":\"Send the invoice\",\"remind_at\":\"2026-11-30 09:00\"}"}}]}`)
+			}))
+			defer server.Close()
+			c := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
+			got, err := c.Interpret(t.Context(), tc.message, tc.quoted, now, "Asia/Kolkata", nil, 0)
+			if tc.wantClarification {
+				if err != nil || got.Kind != group.Chat || got.AssignToSender || got.Reply != clarifySelfTask {
+					t.Fatalf("missing task did not ask for clarification: %+v (%v)", got, err)
+				}
+			} else if err != nil || got.Kind != group.CreateReminder || !got.AssignToSender ||
+				got.Title != "Send the invoice" || got.RemindAt != "2026-11-30 09:00" {
+				t.Fatalf("did not make a self-assigned task: %+v (%v)", got, err)
 			}
 		})
 	}

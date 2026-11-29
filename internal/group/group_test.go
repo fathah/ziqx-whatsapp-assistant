@@ -39,13 +39,80 @@ type fakeAI struct {
 	sentHistory [][]string
 }
 
+type interpreterFunc func(context.Context, string, string, time.Time, string, []string, int) (Action, error)
+
+func (fn interpreterFunc) Interpret(ctx context.Context, text, quote string, now time.Time, zone string, history []string, mentionCount int) (Action, error) {
+	return fn(ctx, text, quote, now, zone, history, mentionCount)
+}
+
+func TestSelfReminderTagsSenderAndSupportsCompletion(t *testing.T) {
+	s, send, _ := testService(t)
+	s.Location = time.FixedZone("IST", 19800)
+	ctx := t.Context()
+	const chat, sender, other = "123@g.us", "111@lid", "222@lid"
+	const requested = "remind me to do this tomorrow at 9am"
+	const quoted = "Send the invoice"
+	if err := s.ObserveGroup(ctx, chat, "Crew", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApproval(ctx, chat, true); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().In(s.Location)
+	tomorrow := stamp.AddDate(0, 0, 1)
+	due := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 9, 0, 0, 0, s.Location)
+	s.AI = interpreterFunc(func(_ context.Context, message, quote string, _ time.Time, _ string, _ []string, _ int) (Action, error) {
+		if message != requested || quote != quoted {
+			t.Fatalf("unexpected reminder context: %q, %q", message, quote)
+		}
+		return Action{Kind: CreateReminder, AssignToSender: true, Title: quoted, RemindAt: due.Format("2006-01-02 15:04"), Recipients: []int{0}}, nil
+	})
+	if err := s.Enqueue(ctx, Message{Channel: chat, Sender: sender, ID: "request", Body: requested,
+		Original: "@ziqxy " + requested, QuotedTask: quoted, Mentions: []string{other}, Time: stamp}); err != nil {
+		t.Fatal(err)
+	}
+	if more, err := s.process(ctx); !more || err != nil {
+		t.Fatalf("could not process reminder: %v (%v)", more, err)
+	}
+	var taskAssignees, reminderAssignees string
+	var savedDue int64
+	err := s.DB.QueryRowContext(ctx, `SELECT t.assignees, r.assignees, r.due_at FROM tasks t JOIN reminders r
+		ON r.channel=t.channel AND r.task_id=t.id WHERE t.channel=? AND t.id=1`, chat).Scan(&taskAssignees, &reminderAssignees, &savedDue)
+	if err != nil || taskAssignees != encodeMentions([]string{sender}) || taskAssignees != reminderAssignees || savedDue != due.Unix() {
+		t.Fatalf("wrong task or reminder: %q, %q, %d (%v)", taskAssignees, reminderAssignees, savedDue, err)
+	}
+	var remainingQuotes int
+	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM inbox_task_quotes`).Scan(&remainingQuotes); err != nil || remainingQuotes != 0 {
+		t.Fatalf("quoted task text remained in the queue: %d (%v)", remainingQuotes, err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE reminders SET retry_at=1 WHERE channel=?`, chat); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reminders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(send.sent) != 1 || send.sent[0].chat != chat || len(send.sent[0].mentions) != 1 || send.sent[0].mentions[0] != sender {
+		t.Fatalf("reminder did not tag the sender in the original group: %+v", send.sent)
+	}
+	if err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: sender, ID: "done", TargetID: send.sent[0].id,
+		Reaction: true, Time: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if more, err := s.process(ctx); !more || err != nil {
+		t.Fatalf("could not process completion: %v (%v)", more, err)
+	}
+	if tasks, err := s.TaskList(ctx); err != nil || len(tasks) != 0 {
+		t.Fatalf("self-reminder remained open: %+v (%v)", tasks, err)
+	}
+}
+
 func TestQuestionWithoutAIKeepsTaskHelpExplicit(t *testing.T) {
 	s := &Service{WakeWord: "@ziqxy", Location: time.UTC}
-	if action, reply := s.interpret(t.Context(), "What is the distance between Jupiter and Earth?", time.Now(), nil, 0); action.Kind != "" ||
+	if action, reply := s.interpret(t.Context(), "What is the distance between Jupiter and Earth?", "", time.Now(), nil, 0); action.Kind != "" ||
 		!strings.Contains(reply, "AI connected") || strings.Contains(reply, "/task") {
 		t.Fatalf("unexpected question fallback: %+v %q", action, reply)
 	}
-	if _, reply := s.interpret(t.Context(), "help", time.Now(), nil, 0); !strings.Contains(reply, "/task list") {
+	if _, reply := s.interpret(t.Context(), "help", "", time.Now(), nil, 0); !strings.Contains(reply, "/task list") {
 		t.Fatalf("explicit help did not show the commands: %q", reply)
 	}
 }
@@ -72,7 +139,7 @@ func TestAmbiguousMeetingAsksForMissingSchedule(t *testing.T) {
 	}
 }
 
-func (f *fakeAI) Interpret(_ context.Context, text string, _ time.Time, _ string, history []string, _ int) (Action, error) {
+func (f *fakeAI) Interpret(_ context.Context, text, _ string, _ time.Time, _ string, history []string, _ int) (Action, error) {
 	f.sentHistory = append(f.sentHistory, history)
 	if strings.Contains(text, "BSNL") {
 		return Action{Kind: Create, Title: "Pay BSNL WiFi", Payment: true, Recipients: []int{0}}, nil

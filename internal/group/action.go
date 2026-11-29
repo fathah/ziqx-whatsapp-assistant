@@ -39,12 +39,13 @@ type Action struct {
 	TimeOfDay       string
 	MissingSchedule string
 	Recipients      []int
+	AssignToSender  bool
 	Payment         bool
 	Reply           string
 }
 
 type Interpreter interface {
-	Interpret(ctx context.Context, text string, now time.Time, zone string, history []string, mentionCount int) (Action, error)
+	Interpret(ctx context.Context, text, quotedTask string, now time.Time, zone string, history []string, mentionCount int) (Action, error)
 }
 
 func MentionLabel(index int) string { return fmt.Sprintf("[member %d]", index+1) }
@@ -58,7 +59,19 @@ var (
 	memberTarget           = regexp.MustCompile(`^\[member ([1-9][0-9]*)\]`)
 	memberSeparator        = regexp.MustCompile(`^(?:\s*,\s*(?:and\s+)?|\s+and\s+)`)
 	missingTaskOwner       = regexp.MustCompile(`(?i)^(?:please\s+)?assign\s+(?:(?:a|the)\s+)?task\s+to\s+(?:remove|kick|notify|inform|call|message)\s+\[member [1-9][0-9]*\]$`)
+	selfReminderRequest    = regexp.MustCompile(`(?i)^(?:(?:hey|hi),? )?(?:(?:can|could|would) you )?(?:please )?remind me to\b`)
+	quotedTaskReference    = regexp.MustCompile(`(?i)^\s*(?:do|handle|finish|take care of)\s+(?:this|that|it)(?:[.!?,;:]*$|[,]?\s+(?:today|tonight|tomorrow|next|at|by|on|after|in|this|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)`)
 )
+
+func SelfReminderRequest(text string) bool {
+	return selfReminderRequest.MatchString(strings.Join(strings.Fields(text), " "))
+}
+
+func UsesQuotedTask(text string) bool {
+	text = strings.Join(strings.Fields(text), " ")
+	request := selfReminderRequest.FindStringIndex(text)
+	return request != nil && quotedTaskReference.MatchString(text[request[1]:])
+}
 
 const ReassignPrompt = "Who should take that task? Tag them here, or say “everyone.”"
 
@@ -184,6 +197,9 @@ func parseCommand(text string) (Action, error) {
 
 func (a Action) validate(now time.Time, local *time.Location) (Action, int64, error) {
 	a.Title = strings.Join(strings.Fields(a.Title), " ")
+	if a.AssignToSender && a.Kind != CreateReminder {
+		return a, 0, ErrUnclear
+	}
 	switch a.Kind {
 	case Create, CreateReminder, AnnualReminder, OneTimeReminder:
 		if a.Title == "" {

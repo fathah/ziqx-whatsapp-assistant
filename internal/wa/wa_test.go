@@ -44,6 +44,31 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 	}
 }
 
+func TestSelfReminderQuoteStaysInItsGroup(t *testing.T) {
+	chat := types.NewJID("123", types.GroupServer)
+	sender := types.NewJID("222", types.HiddenUserServer)
+	adapter := New("", "@ziqxy", nil)
+	quote := &waE2E.ContextInfo{StanzaID: proto.String("earlier"),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String("Send the invoice to @111222333")}}
+	event := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsGroup: true}},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("@ziqxy remind me to do this tomorrow at 9am"), ContextInfo: quote,
+		}}}
+	message, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID)
+	if !ok || message.Sender != sender.String() || message.QuotedTask != "Send the invoice to a group member" {
+		t.Fatalf("did not capture same-group task quote: %+v (%v)", message, ok)
+	}
+	quote.RemoteJID = proto.String("999@g.us")
+	if message, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID); !ok || message.QuotedTask != "" {
+		t.Fatalf("cross-group quote got through: %+v (%v)", message, ok)
+	}
+	quote.RemoteJID = proto.String(chat.String())
+	event.Message.ExtendedTextMessage.Text = proto.String("@ziqxy remind me to send another invoice tomorrow at 9am")
+	if message, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID); !ok || message.QuotedTask != "" {
+		t.Fatalf("unneeded quote got through: %+v (%v)", message, ok)
+	}
+}
+
 func TestNativeTaskCompletionTarget(t *testing.T) {
 	botPhone := types.NewJID("919000000001", types.DefaultUserServer)
 	botLID := types.NewJID("111", types.HiddenUserServer)
