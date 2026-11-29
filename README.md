@@ -65,9 +65,11 @@ Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.types
 
 ## Optional Ziqx Auth callback
 
-Set `ZAUTH_CALLBACK_ENDPOINT` and `WHATSAPP_AUTH_BOT_TOKEN` in `.env` and restart the service with the updated environment. Send the code as a private text to the linked assistant account. The full message must start with `ZAUTH` and be exactly 17 characters, including the 12-character code after the prefix. A wake word is unnecessary.
+Set `ZAUTH_CALLBACK_ENDPOINT=https://ziqx.cc/api/auth/whatsapp/callback` in `.env` and use the same `WHATSAPP_AUTH_BOT_TOKEN` as Ziqx Core. Restart the service with the updated environment. Send the code as a private text to the linked assistant account. The full message must start with `ZAUTH` and be exactly 17 characters, including the 12-character code after the prefix. A wake word is unnecessary.
 
-The assistant sends `POST` to `ZAUTH_CALLBACK_ENDPOINT` with `Authorization: Bearer <WHATSAPP_AUTH_BOT_TOKEN>` and `Content-Type: application/json`. The JSON contains the full message and the sender's international phone number, for example `{"authCode":"ZAUTHAB12CD34EF56","phone":"+12025550123"}`. The callback is enabled by those two variables and uses the linked WhatsApp connection.
+The assistant sends `POST` to `ZAUTH_CALLBACK_ENDPOINT` with `Authorization: Bearer <WHATSAPP_AUTH_BOT_TOKEN>` and `Content-Type: application/json`. The JSON contains the full message and the sender's international phone number, for example `{"authCode":"ZAUTHAB12CD34EF56","phone":"+12025550123"}`.
+
+The assistant reads `success` and `message` from every JSON response, including HTTP errors, and sends `message` back to the same chat. After a timeout it retries the same callback once. Replies are deduplicated by incoming WhatsApp message ID and expire 24 hours after the original message. [WhatsApp Business Messaging Policy](https://business.whatsapp.com/policy)
 
 ## Optional Ziqx Auth verification API
 

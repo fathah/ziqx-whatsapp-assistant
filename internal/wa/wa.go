@@ -26,6 +26,7 @@ import (
 )
 
 type Receiver interface {
+	authReplyQueue
 	Enqueue(context.Context, group.Message) error
 	ObserveGroup(context.Context, string, string, bool) error
 	BindAccount(context.Context, string) error
@@ -218,7 +219,7 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver, authCallback 
 					}
 					return true
 				}
-				if matched, err := forwardAuthCode(ctx, authCallback, e, client.Store.GetAltJID); matched {
+				if matched, err := forwardAuthCode(ctx, authCallback, receiver, e, client.Store.GetAltJID); matched {
 					if err != nil {
 						a.log.Warn("WhatsApp auth callback failed", "error", err)
 					}

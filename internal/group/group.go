@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
     id INTEGER PRIMARY KEY CHECK (id=1),
     phone TEXT NOT NULL
 );
-` + foodPollSchema
+` + foodPollSchema + authReplySchema
 
 type Sender interface {
 	Ready() bool
@@ -183,6 +183,9 @@ func (s *Service) Run(ctx context.Context) {
 		s.runWorker(ctx, "send chat replies", func(ctx context.Context) (bool, error) {
 			if !s.Sender.Ready() {
 				return false, nil
+			}
+			if sent, err := s.sendAuthReply(ctx); err != nil || sent {
+				return sent, err
 			}
 			return s.sendReply(ctx)
 		})

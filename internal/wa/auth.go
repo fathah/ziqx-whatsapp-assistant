@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow/types"
@@ -12,7 +13,12 @@ import (
 	"ziqx/whatsapp-assistant/internal/auth"
 )
 
-func forwardAuthCode(ctx context.Context, callback *auth.Callback, event *events.Message, getAltJID func(context.Context, types.JID) (types.JID, error)) (bool, error) {
+type authReplyQueue interface {
+	HasAuthReply(context.Context, string) (bool, error)
+	QueueAuthReply(context.Context, string, string, string, time.Time) error
+}
+
+func forwardAuthCode(ctx context.Context, callback *auth.Callback, replies authReplyQueue, event *events.Message, getAltJID func(context.Context, types.JID) (types.JID, error)) (bool, error) {
 	info := event.Info
 	sender := info.Sender.ToNonAD()
 	if callback == nil || info.IsGroup || info.IsFromMe || event.IsEdit || !mentionable(sender) || info.Chat.ToNonAD() != sender {
@@ -21,6 +27,14 @@ func forwardAuthCode(ctx context.Context, callback *auth.Callback, event *events
 	code := textBody(event.Message)
 	if !strings.HasPrefix(code, "ZAUTH") || utf8.RuneCountInString(code) != 17 {
 		return false, nil
+	}
+	now := time.Now()
+	expires := info.Timestamp.Add(24 * time.Hour)
+	if info.ID == "" || info.Timestamp.After(now.Add(2*time.Minute)) || !now.Before(expires) {
+		return true, nil
+	}
+	if exists, err := replies.HasAuthReply(ctx, info.ID); err != nil || exists {
+		return true, err
 	}
 	phone := phoneFromJID(sender)
 	if phone == "" {
@@ -37,7 +51,11 @@ func forwardAuthCode(ctx context.Context, callback *auth.Callback, event *events
 	if phone == "" {
 		return true, nil
 	}
-	return true, callback.Send(ctx, code, phone)
+	response, err := callback.Send(ctx, code, phone)
+	if err != nil {
+		return true, err
+	}
+	return true, replies.QueueAuthReply(ctx, info.ID, info.Chat.ToNonAD().String(), response.Message, expires)
 }
 
 func phoneFromJID(jid types.JID) string {

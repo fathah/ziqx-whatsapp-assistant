@@ -128,7 +128,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if _, err := scheduler.AddFunc(cfg.cleanupCron, func() {
 		jobCtx, done := context.WithTimeout(ctx, time.Minute)
 		defer done()
-		jobResult(ctx, panel, log, "Cleanup", cleanup(jobCtx))
+		jobResult(ctx, panel, log, "Cleanup", errors.Join(cleanup(jobCtx), assistant.CleanupAuthReplies(jobCtx)))
 	}); err != nil {
 		return fmt.Errorf("CLEANUP_CRON: %w", err)
 	}
