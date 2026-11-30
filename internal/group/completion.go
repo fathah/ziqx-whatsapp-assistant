@@ -40,26 +40,31 @@ func linkTaskReply(ctx context.Context, tx *sql.Tx, channel, messageID string, t
 	return err
 }
 
+func taskIDForMessage(ctx context.Context, tx *sql.Tx, channel, messageID string, reaction bool) (int64, error) {
+	var taskID int64
+	err := tx.QueryRowContext(ctx, `SELECT task_id FROM task_messages
+		WHERE channel=? AND message_id=? AND (reminder=1 OR ?=0)`, channel, messageID, reaction).Scan(&taskID)
+	return taskID, err
+}
+
 // EnqueueTaskCompletion resolves the WhatsApp message ID using the bot's own outbound records.
-func (s *Service) EnqueueTaskCompletion(ctx context.Context, event TaskCompletion) error {
+func (s *Service) EnqueueTaskCompletion(ctx context.Context, event TaskCompletion) (bool, error) {
 	now := time.Now()
 	if event.Channel == "" || event.Sender == "" || event.ID == "" || event.TargetID == "" ||
 		event.Time.Before(now.Add(-24*time.Hour)) || event.Time.After(now.Add(2*time.Minute)) {
-		return nil
+		return false, nil
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	var taskID int64
-	err = tx.QueryRowContext(ctx, `SELECT task_id FROM task_messages
-		WHERE channel=? AND message_id=? AND (reminder=1 OR ?=0)`, event.Channel, event.TargetID, event.Reaction).Scan(&taskID)
+	taskID, err := taskIDForMessage(ctx, tx, event.Channel, event.TargetID, event.Reaction)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	var seq int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO inbox (channel, sender, message_id, body, memory, context_text, assignees, received_at)
@@ -68,16 +73,16 @@ func (s *Service) EnqueueTaskCompletion(ctx context.Context, event TaskCompletio
 		ON CONFLICT(channel, sender, message_id) DO NOTHING RETURNING seq`,
 		event.Sender, event.ID, event.Time.Unix(), event.Channel, event.Time.Unix()).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return true, nil
 	}
 	if err != nil {
-		return err
+		return true, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_completion_events (inbox_seq, task_id, sender_alt) VALUES (?, ?, ?)`,
 		seq, taskID, event.SenderAlt); err != nil {
-		return err
+		return true, err
 	}
-	return tx.Commit()
+	return true, tx.Commit()
 }
 
 func (s *Service) completeFromTaskMessage(ctx context.Context, tx *sql.Tx, channel, sender, senderAlt string, taskID, now int64) (string, error) {

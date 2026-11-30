@@ -47,7 +47,7 @@ type Action struct {
 }
 
 type Interpreter interface {
-	Interpret(ctx context.Context, text, quotedTask string, now time.Time, zone string, history []string, mentionCount int) (Action, error)
+	Interpret(ctx context.Context, text string, reply ReplyContext, now time.Time, zone string, history []string, mentionCount int) (Action, error)
 }
 
 const DefaultTaskPriority = 4
@@ -79,6 +79,7 @@ var (
 	taskIDs                = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
 	reassignment           = regexp.MustCompile(`(?i)^(?:please\s+)?(reassign|assign|change|move)\s+(?:the\s+)?(?:task\s+)?#?([1-9][0-9]*)(?:\s+(.*))?$`)
 	priorityChange         = regexp.MustCompile(`(?i)^(?:please )?(?:change|set) (?:the )?task #?([0-9]+) (?:priority )?to p([0-9]+)$`)
+	priorityReply          = regexp.MustCompile(`(?i)^(?:please )?(?:set|change) (?:this(?: task)?|it) (?:as|to) (p[0-9]+)$`)
 	priorityTaskRequest    = regexp.MustCompile(`(?i)^((?:please\s+)?(?:add|create)\s+)(?:an?\s+)?p([0-9]+)\s+task(\s|:|$)`)
 	priorityCode           = regexp.MustCompile(`(?i)^p([0-9]+)$`)
 	memberTarget           = regexp.MustCompile(`^\[member ([1-9][0-9]*)\]`)
@@ -99,6 +100,14 @@ func UsesQuotedTask(text string) bool {
 }
 
 const ReassignPrompt = "Who should take that task? Tag them here, or say “everyone.”"
+
+func TaskPriorityReplyCode(text string) string {
+	parts := priorityReply.FindStringSubmatch(strings.Trim(strings.Join(strings.Fields(text), " "), " .!?"))
+	if parts == nil {
+		return ""
+	}
+	return parts[1]
+}
 
 func parsePriorityChange(text string) (Action, string) {
 	parts := priorityChange.FindStringSubmatch(strings.Trim(strings.Join(strings.Fields(text), " "), " .!?"))
@@ -197,6 +206,13 @@ func ExplicitTaskID(text string) (int64, bool) {
 	}
 	id, err := strconv.ParseInt(matches[0][1], 10, 64)
 	return id, err == nil
+}
+
+func (r ReplyContext) TaskIDForReply(text string) (int64, bool) {
+	if r.TaskID > 0 && !taskIDs.MatchString(text) {
+		return r.TaskID, true
+	}
+	return ExplicitTaskID(text)
 }
 
 func parseCommand(text string) (Action, error) {
@@ -332,26 +348,30 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 	}
 	date, err := parseTime(a.RemindAt, local)
 	if err != nil {
-		return a, 0, errors.New("What day and time should I remind you?")
+		return a, 0, scheduleQuestion("What day and time should I remind you?")
 	}
 	if !date.After(now) {
-		return a, 0, errors.New("That time has already passed. When should I remind you?")
+		return a, 0, scheduleQuestion("That time has already passed. When should I remind you?")
 	}
 	return a, date.Unix(), nil
 }
 
+type scheduleQuestion string
+
+func (q scheduleQuestion) Error() string { return string(q) }
+
 func missingScheduleQuestion(missing string) error {
 	switch missing {
 	case "day":
-		return errors.New("What day should I remind you?")
+		return scheduleQuestion("What day should I remind you?")
 	case "time":
-		return errors.New("What time should I remind you?")
+		return scheduleQuestion("What time should I remind you?")
 	case "am_pm":
-		return errors.New("Is that AM or PM?")
+		return scheduleQuestion("Is that AM or PM?")
 	case "day_and_am_pm":
-		return errors.New("What day is that, and did you mean AM or PM?")
+		return scheduleQuestion("What day is that, and did you mean AM or PM?")
 	case "day_and_time":
-		return errors.New("What day and time should I remind you?")
+		return scheduleQuestion("What day and time should I remind you?")
 	default:
 		return ErrUnclear
 	}

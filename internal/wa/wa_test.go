@@ -69,6 +69,47 @@ func TestSelfReminderQuoteStaysInItsGroup(t *testing.T) {
 	}
 }
 
+func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
+	bot := types.NewJID("919000000001", types.DefaultUserServer)
+	botLID := types.NewJID("111", types.HiddenUserServer)
+	chat := types.NewJID("123", types.GroupServer)
+	sender := types.NewJID("222", types.HiddenUserServer)
+	adapter := New("", "@ziqxy", nil)
+	for _, tc := range []struct {
+		name, text, messageID, author, remote string
+		accept                                bool
+		wantTarget                            string
+	}{
+		{"reply to bot", "set this as P1??", "target", botLID.String(), chat.String(), true, "target"},
+		{"optional wake word", "@ziqxy set this as p2", "target", bot.String(), "", true, "target"},
+		{"no quote", "set this as P1", "", "", "", false, ""},
+		{"quote from another member", "set this as P1", "target", sender.String(), chat.String(), false, ""},
+		{"quote from another group", "set this as P1", "target", bot.String(), "999@g.us", false, ""},
+		{"ordinary reply", "Can you explain that?", "target", bot.String(), chat.String(), true, "target"},
+		{"quote with no author", "Can you explain that?", "target", "", chat.String(), true, "target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := &events.Message{
+				Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsGroup: true}},
+				Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text: proto.String(tc.text), ContextInfo: &waE2E.ContextInfo{
+						StanzaID: proto.String(tc.messageID), Participant: proto.String(tc.author), RemoteJID: proto.String(tc.remote),
+						QuotedMessage: &waE2E.Message{Conversation: proto.String("Here is my answer, @12345678")},
+					},
+				}},
+			}
+			message, ok := adapter.inbound(event, bot, botLID)
+			if ok != tc.accept || message.ReplyTo != tc.wantTarget {
+				t.Fatalf("unexpected priority reply: %+v (%v)", message, ok)
+			}
+			if ok && (message.RequireBotReply != (tc.name != "optional wake word") ||
+				tc.author != "" && message.BotQuote != "Here is my answer, a group member" || tc.author == "" && message.BotQuote != "") {
+				t.Fatalf("unexpected quoted context: %+v", message)
+			}
+		})
+	}
+}
+
 func TestNativeTaskCompletionTarget(t *testing.T) {
 	botPhone := types.NewJID("919000000001", types.DefaultUserServer)
 	botLID := types.NewJID("111", types.HiddenUserServer)

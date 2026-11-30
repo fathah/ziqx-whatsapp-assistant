@@ -40,7 +40,7 @@ func TestTaskCompletionShortcuts(t *testing.T) {
 	}
 	complete := func(channel, eventID, target, from, alt string, reaction bool, queued bool) {
 		t.Helper()
-		if err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: channel, ID: eventID, TargetID: target,
+		if _, err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: channel, ID: eventID, TargetID: target,
 			Sender: from, SenderAlt: alt, Reaction: reaction, Time: time.Now()}); err != nil {
 			t.Fatal(err)
 		}

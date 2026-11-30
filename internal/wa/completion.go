@@ -31,7 +31,7 @@ func receiveTaskCompletion(ctx context.Context, client *whatsmeow.Client, receiv
 			completion.SenderAlt = alt.ToNonAD().String()
 		}
 	}
-	return true, receiver.EnqueueTaskCompletion(ctx, completion)
+	return receiver.EnqueueTaskCompletion(ctx, completion)
 }
 
 func taskCompletionEvent(event *events.Message, ownPhone, ownLID types.JID) (group.TaskCompletion, bool) {
@@ -64,14 +64,8 @@ func taskCompletionEvent(event *events.Message, ownPhone, ownLID types.JID) (gro
 		targetID, remote, author = quote.GetStanzaID(), quote.GetRemoteJID(), quote.GetParticipant()
 	}
 	channel := info.Chat.ToNonAD().String()
-	if targetID == "" || remote != "" && remote != channel {
+	if !isBotMessageTarget(channel, targetID, remote, author, ownPhone, ownLID) {
 		return group.TaskCompletion{}, false
-	}
-	if author != "" {
-		jid, err := types.ParseJID(author)
-		if err != nil || !mentionable(jid) || (jid.ToNonAD() != ownPhone && jid.ToNonAD() != ownLID) {
-			return group.TaskCompletion{}, false
-		}
 	}
 	completion := group.TaskCompletion{
 		Channel: channel, Sender: info.Sender.ToNonAD().String(), ID: info.ID,
@@ -81,6 +75,17 @@ func taskCompletionEvent(event *events.Message, ownPhone, ownLID types.JID) (gro
 		completion.SenderAlt = info.SenderAlt.ToNonAD().String()
 	}
 	return completion, true
+}
+
+func isBotMessageTarget(channel, targetID, remote, author string, ownPhone, ownLID types.JID) bool {
+	if targetID == "" || remote != "" && remote != channel {
+		return false
+	}
+	if author == "" {
+		return true
+	}
+	jid, err := types.ParseJID(author)
+	return err == nil && mentionable(jid) && (jid.ToNonAD() == ownPhone || jid.ToNonAD() == ownLID)
 }
 
 func doneReaction(text string) bool { return strings.TrimSuffix(text, "\uFE0F") == "✅" }

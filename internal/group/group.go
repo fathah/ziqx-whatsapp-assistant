@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
     id INTEGER PRIMARY KEY CHECK (id=1),
     phone TEXT NOT NULL
 );
-` + foodPollSchema + authReplySchema + taskCompletionSchema
+` + foodPollSchema + authReplySchema + taskCompletionSchema + botQuoteSchema
 
 func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	db, err := sqlite.Open(ctx, path, Schema)
@@ -130,10 +130,11 @@ type Service struct {
 
 type Message struct {
 	Channel, Sender, ID, Body, Original string
-	QuotedTask                          string
+	QuotedTask, ReplyTo, BotQuote       string
 	Time                                time.Time
 	Mentions                            []string
 	Personal                            bool
+	RequireBotReply                     bool
 }
 
 type Task struct {
@@ -159,6 +160,20 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 		return err
 	}
 	defer tx.Rollback()
+	var quote ReplyContext
+	if m.ReplyTo != "" && (pending != nil || m.RequireBotReply) {
+		quote, err = resolveBotReply(ctx, tx, m)
+		if err != nil {
+			return err
+		}
+		if code := TaskPriorityReplyCode(m.Body); pending != nil && quote.TaskID > 0 && code != "" {
+			// Run the numbered command using the task ID recorded for the quoted message.
+			pending = fmt.Sprintf("change task #%d to %s", quote.TaskID, code)
+		}
+	}
+	if m.RequireBotReply && quote.BotMessage == "" {
+		return nil
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid, personal, approved) VALUES (?, ?, ?)`, m.Channel, m.Personal, m.Personal); err != nil {
 		return err
 	}
@@ -176,6 +191,12 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	}
 	if m.QuotedTask != "" && !m.Personal && pending != nil && UsesQuotedTask(m.Body) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_task_quotes (inbox_seq, text) VALUES (?, substr(?, 1, 500))`, seq, m.QuotedTask); err != nil {
+			return err
+		}
+	}
+	if quote.BotMessage != "" && pending != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_bot_quotes (inbox_seq,text,earlier_request,earlier_request_at,task_id,source_seq)
+			VALUES (?, substr(?,1,2000), ?, ?, ?, ?)`, seq, quote.BotMessage, quote.EarlierRequest, quote.EarlierRequestAt, quote.TaskID, quote.sourceSeq); err != nil {
 			return err
 		}
 	}
@@ -260,7 +281,7 @@ func (s *Service) work(ctx context.Context, name string, next func(context.Conte
 	}
 }
 
-func (s *Service) interpret(ctx context.Context, body, quotedTask string, now time.Time, history []string, mentionCount int) (Action, string) {
+func (s *Service) interpret(ctx context.Context, body string, quote ReplyContext, now time.Time, history []string, mentionCount int) (Action, string) {
 	if len(body) > 8000 {
 		return Action{}, ""
 	}
@@ -286,6 +307,9 @@ func (s *Service) interpret(ctx context.Context, body, quotedTask string, now ti
 	if action, reply := parsePriorityChange(body); action.Kind != "" || reply != "" {
 		return action, reply
 	}
+	if TaskPriorityReplyCode(body) != "" {
+		return Action{}, "Reply to one of my task confirmations or reminders to set its priority."
+	}
 	if action, reply := parseReassignment(body, mentionCount); action.Kind != "" || reply != "" {
 		return action, reply
 	}
@@ -302,7 +326,7 @@ func (s *Service) interpret(ctx context.Context, body, quotedTask string, now ti
 	if s.AI == nil {
 		return Action{}, "I need my AI connected before I can answer that."
 	}
-	a, err := s.AI.Interpret(ctx, taskText, quotedTask, now.In(s.Location), s.Location.String(), history, mentionCount)
+	a, err := s.AI.Interpret(ctx, taskText, quote, now.In(s.Location), s.Location.String(), history, mentionCount)
 	switch {
 	case errors.Is(err, ErrNoAction):
 		return Action{}, ""
@@ -347,21 +371,28 @@ func casualReply(body string) string {
 }
 
 func (s *Service) help() string {
-	return fmt.Sprintf("Hey! Try %s /task list, /task add <title> [| YYYY-MM-DD HH:MM] [| P1–P5], /task done <id>, /task remind <id> | YYYY-MM-DD HH:MM, /task once YYYY-MM-DD HH:MM | <title>, /task annual MM-DD [HH:MM] | <title>, /task reminders, /task cancel-reminder <id>, or /task memory [search]. To change priority, say %s change task #1 to P1. Reminder times use %s.", s.WakeWord, s.WakeWord, s.Location)
+	return fmt.Sprintf("Hey! Try %s /task list, /task add <title> [| YYYY-MM-DD HH:MM] [| P1–P5], /task done <id>, /task remind <id> | YYYY-MM-DD HH:MM, /task once YYYY-MM-DD HH:MM | <title>, /task annual MM-DD [HH:MM] | <title>, /task reminders, /task cancel-reminder <id>, or /task memory [search]. To change priority, say %s change task #1 to P1 or reply “set this as P1” to a task message. Reminder times use %s.", s.WakeWord, s.WakeWord, s.Location)
 }
 
 func (s *Service) process(ctx context.Context) (bool, error) {
 	var seq, received, completionID int64
-	var channel, body, storedMentions, sender, senderAlt, quotedTask string
+	var channel, body, storedMentions, sender, senderAlt string
+	var quote ReplyContext
+	var draftJSON sql.NullString
 	var personal bool
 	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal,
-		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,'')
+		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,''),
+		COALESCE(b.text,''), COALESCE(b.earlier_request,''), COALESCE(b.earlier_request_at,0), COALESCE(b.task_id,0),
+		COALESCE(b.source_seq,0), d.draft
 		FROM inbox i JOIN channels c ON i.channel=c.jid
 		LEFT JOIN task_completion_events e ON i.seq=e.inbox_seq
 		LEFT JOIN inbox_task_quotes q ON i.seq=q.inbox_seq
+		LEFT JOIN inbox_bot_quotes b ON i.seq=b.inbox_seq
+		LEFT JOIN inbox_schedule_drafts d ON b.source_seq=d.inbox_seq
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
-		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt, &quotedTask)
+		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt,
+		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -373,29 +404,42 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	var output string
 	var assignees []string
 	var reminder int64
+	var resumed, nextDraft *scheduleDraft
 	now := time.Now()
 	if completionID == 0 {
-		var history []string
-		if s.AI != nil && len(body) <= 8000 && !strings.HasPrefix(strings.ToLower(body), "/task ") {
-			history, err = s.recentContext(ctx, channel, seq)
-			if err != nil {
-				return false, err
-			}
+		command, _, _ := strings.Cut(strings.TrimSpace(body), " ")
+		isTaskCommand := strings.EqualFold(command, "/task")
+		if draftJSON.Valid && len(body) <= 8000 && !isTaskCommand {
+			resumed, output, err = s.resumeSchedule(ctx, draftJSON.String, body, quote, time.Unix(received, 0))
 		}
-		var mentions []string
-		if err := json.Unmarshal([]byte(storedMentions), &mentions); err != nil {
+		if err != nil {
 			return false, err
 		}
-		if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
-			body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
+		if resumed != nil {
+			action, assignees = resumed.Action, resumed.Assignees
+		} else if output == "" {
+			var history []string
+			if s.AI != nil && len(body) <= 8000 && !isTaskCommand {
+				history, err = s.recentContext(ctx, channel, seq)
+				if err != nil {
+					return false, err
+				}
+			}
+			var mentions []string
+			if err := json.Unmarshal([]byte(storedMentions), &mentions); err != nil {
+				return false, err
+			}
+			if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
+				body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
+			}
+			action, output = s.interpret(ctx, body, quote, time.Unix(received, 0), history, len(mentions))
+			if action.AssignToSender {
+				assignees = []string{sender}
+			} else {
+				assignees = selectRecipients(mentions, action.Recipients)
+			}
 		}
-		action, output = s.interpret(ctx, body, quotedTask, time.Unix(received, 0), history, len(mentions))
 		now = time.Now()
-		if action.AssignToSender {
-			assignees = []string{sender}
-		} else {
-			assignees = selectRecipients(mentions, action.Recipients)
-		}
 		if personal && action.Kind != "" && action.Kind != Memory {
 			output = "I keep tasks and reminders in the group where they were added."
 		}
@@ -410,6 +454,16 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 				output = "I couldn’t save that. Try it with a short title or the task number."
 			} else if err != nil {
 				output = err.Error()
+				var question scheduleQuestion
+				if errors.As(err, &question) {
+					nextDraft = &scheduleDraft{Action: action, Assignees: assignees, Request: body, ReceivedAt: received}
+					if resumed != nil {
+						nextDraft.Request, nextDraft.ReceivedAt = resumed.Request, resumed.ReceivedAt
+						if len(nextDraft.Request)+len(body) < 7800 {
+							nextDraft.Request += "\nEarlier clarification: " + body
+						}
+					}
+				}
 			} else if (action.Kind == Create || action.Kind == CreateReminder) && !validTaskPriority(action.Priority) {
 				action.Priority = s.classifyTaskPriority(ctx, action.Title)
 			}
@@ -432,6 +486,15 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		FROM channels WHERE jid=?`, seq, channel).Scan(&approved)
 	if err != nil || !approved {
 		return false, err
+	}
+	if resumed != nil && (output == "" || nextDraft != nil) {
+		result, err := tx.ExecContext(ctx, `UPDATE inbox_schedule_drafts SET draft='' WHERE inbox_seq=? AND draft<>''`, quote.sourceSeq)
+		if err != nil {
+			return false, err
+		}
+		if count, err := result.RowsAffected(); err != nil || count == 0 {
+			return false, err
+		}
 	}
 	var linkedID string
 	if completionID != 0 {
@@ -458,8 +521,22 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		}
 		reply, replyID = output, linkedID
 	}
-	if quotedTask != "" {
+	if nextDraft != nil {
+		data, err := json.Marshal(nextDraft)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_schedule_drafts (inbox_seq, draft) VALUES (?, ?)`, seq, string(data)); err != nil {
+			return false, err
+		}
+	}
+	if quote.QuotedTask != "" {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_task_quotes WHERE inbox_seq=?`, seq); err != nil {
+			return false, err
+		}
+	}
+	if quote.BotMessage != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_bot_quotes WHERE inbox_seq=?`, seq); err != nil {
 			return false, err
 		}
 	}
@@ -495,9 +572,6 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64: id, Valid: true}, Title: a.Title, DueAt: reminder, Assignees: assignees, Payment: a.Payment})
 		}
 		text := fmt.Sprintf("Got it, added #%d for %s · %s · P%d%s", id, audience, a.Title, a.Priority, s.reminderText(reminder))
-		if assignees != "[]" {
-			text += "\nReply “done” here when it’s finished."
-		}
 		return text, err
 	case AnnualReminder, OneTimeReminder:
 		id, err := s.putReminder(ctx, tx, channel, Reminder{Title: a.Title, DueAt: reminder, AnnualDay: a.MonthDay, AnnualTime: a.TimeOfDay, Assignees: assignees, Payment: a.Payment})

@@ -25,7 +25,7 @@ func forwardAuthCode(ctx context.Context, callback *auth.Callback, replies authR
 		return false, nil
 	}
 	code := textBody(event.Message)
-	if !strings.HasPrefix(code, "ZAUTH") || utf8.RuneCountInString(code) != 17 {
+	if !isAuthCode(code) {
 		return false, nil
 	}
 	now := time.Now()
@@ -56,6 +56,10 @@ func forwardAuthCode(ctx context.Context, callback *auth.Callback, replies authR
 		return true, err
 	}
 	return true, replies.QueueAuthReply(ctx, info.ID, info.Chat.ToNonAD().String(), response.Message, expires)
+}
+
+func isAuthCode(text string) bool {
+	return strings.HasPrefix(text, "ZAUTH") && utf8.RuneCountInString(text) == 17
 }
 
 func phoneFromJID(jid types.JID) string {

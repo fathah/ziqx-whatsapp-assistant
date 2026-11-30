@@ -19,15 +19,16 @@ The `assistant-data` volume holds the WhatsApp device session, assistant state, 
 
 ## Use the assistant
 
-Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. Use the wake word in private messages too.
+Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. When following up, use WhatsApp **Reply** on Ziqxy’s message. Ziqxy uses the quoted message and your new text together, and the wake word is optional. For example, reply `What do you mean by that?` to an answer or `Move this to tomorrow at 9 AM` to a task reminder.
 
 - `@ziqxy add a task to send the board pack tomorrow at 4pm`
 - `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. If the day or AM/PM is unclear, the assistant asks for it before scheduling.
+- If Ziqxy asks for a missing reminder detail, use WhatsApp **Reply** on its question and supply that detail, for example `11am`. The original requester can finish scheduling this way with the task, priority, and assignee already supplied.
 - Tasks and reminders are for everyone in the group by default. Jev uses native WhatsApp mentions to distinguish assignees and reminder recipients from people mentioned in context.
 - `BSNL WiFi is due, @Althaf @ziqxy` assigns the task to Althaf when his tag is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the group and asks if they paid it.
 - `@ziqxy change task #1 to @Althaf` reassigns the task and updates its pending reminder. Use a native WhatsApp tag or say `to everyone`.
 - `@ziqxy remind me to send the invoice tomorrow at 9 AM` creates a task assigned to you and tags you in the group at that time. To say `remind me to do this`, send the request as a WhatsApp reply to the message describing the task in that group.
-- To finish an assigned task, use WhatsApp **Reply** on the bot’s task confirmation or reminder and send `done`. The assignee can also react to the bot’s task reminder with ✅. Both shortcuts stop pending reminders and work without AI. Earlier task confirmations can still use `@ziqxy /task done ID` or the shortcut on a task reminder.
+- Task reminders tell the assignee how to reply `done` or react ✅ when the task is finished. Both shortcuts stop pending reminders and work without AI. The assignee can also reply `done` to a linked task confirmation or use `@ziqxy /task done ID`.
 - `@ziqxy remind us about abc.com renewal every year on November 20th` schedules a yearly reminder. Calendar dates without a stated time for annual reminders use 9:00 AM. Yearly reminders keep their original timezone. A missed reminder is sent after reconnecting, and multiple missed yearly occurrences produce one catch-up.
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
@@ -44,7 +45,7 @@ Say `@ziqxy add a P1 task to pay the bill tomorrow at 9am` to set the priority w
 
 Tasks default to P4 when Jev is unavailable or returns no priority. Existing tasks get P4. A reminder already sent before the upgrade can be scheduled again with `/task remind`. Follow-ups apply to tasks with a scheduled reminder.
 
-Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending.
+Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. You can also use WhatsApp **Reply** on Ziqxy’s task confirmation, assignment message, or reminder and send `set this as P1`. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending.
 
 The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
 

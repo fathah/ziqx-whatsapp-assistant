@@ -37,10 +37,86 @@ type fakeAI struct {
 	sentHistory [][]string
 }
 
-type interpreterFunc func(context.Context, string, string, time.Time, string, []string, int) (Action, error)
+type interpreterFunc func(context.Context, string, ReplyContext, time.Time, string, []string, int) (Action, error)
 
-func (fn interpreterFunc) Interpret(ctx context.Context, text, quote string, now time.Time, zone string, history []string, mentionCount int) (Action, error) {
+func (fn interpreterFunc) Interpret(ctx context.Context, text string, quote ReplyContext, now time.Time, zone string, history []string, mentionCount int) (Action, error) {
 	return fn(ctx, text, quote, now, zone, history, mentionCount)
+}
+
+type scheduleTestAI struct {
+	Interpreter
+	resolve func(Kind, string, ReplyContext) ScheduleResolution
+}
+
+func (a scheduleTestAI) ResolveSchedule(_ context.Context, kind Kind, text string, quote ReplyContext, _ time.Time, _ string) (ScheduleResolution, error) {
+	return a.resolve(kind, text, quote), nil
+}
+
+func TestTimeOnlyReplyFinishesTheOriginalAssignedTask(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat, requester, assignee = "111@g.us", "111@lid", "222@lid"
+	const question = "What time should I remind you?"
+	const request = "Contact Aimer for sales internship tomorrow. Assign to [member 1]"
+	const title = "Contact Aimer for sales internship"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	stamp := time.Now().UTC()
+	tomorrow := stamp.AddDate(0, 0, 1)
+	due := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 11, 0, 0, 0, time.UTC)
+	var resolutions int
+	s.AI = scheduleTestAI{
+		Interpreter: interpreterFunc(func(_ context.Context, text string, _ ReplyContext, _ time.Time, _ string, _ []string, mentions int) (Action, error) {
+			if text != request || mentions != 1 {
+				t.Fatalf("unexpected new intent: %q, mentions %d", text, mentions)
+			}
+			return Action{Kind: CreateReminder, Title: title, Priority: 2, MissingSchedule: "time", Recipients: []int{0}}, nil
+		}),
+		resolve: func(kind Kind, text string, quote ReplyContext) ScheduleResolution {
+			resolutions++
+			if kind != CreateReminder || text != "11am" || quote.BotMessage != question || quote.EarlierRequest != request || quote.EarlierRequestAt != stamp.Unix() {
+				t.Fatalf("unexpected clarification: %s %q %+v", kind, text, quote)
+			}
+			return ScheduleResolution{RemindAt: due.Format("2006-01-02 15:04")}
+		},
+	}
+	requestAndSend := func(m Message) sentMessage {
+		t.Helper()
+		m.Channel, m.Sender, m.Time = chat, requester, stamp
+		if err := s.Enqueue(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if more, err := s.process(ctx); err != nil || !more {
+			t.Fatalf("process %q: %v (%v)", m.ID, more, err)
+		}
+		if sent, err := s.sendReply(ctx); err != nil || !sent {
+			t.Fatalf("send %q: %v (%v)", m.ID, sent, err)
+		}
+		return send.sent[len(send.sent)-1]
+	}
+	prompt := requestAndSend(Message{ID: "initial", Body: request, Mentions: []string{assignee}})
+	if prompt.text != question {
+		t.Fatalf("unexpected prompt: %q", prompt.text)
+	}
+	list := requestAndSend(Message{ID: "list", Body: "/task list", ReplyTo: prompt.id, RequireBotReply: true})
+	if !strings.Contains(list.text, "no open tasks") {
+		t.Fatalf("explicit command did not take precedence: %q", list.text)
+	}
+	answer := requestAndSend(Message{ID: "follow-up", Body: "11am", ReplyTo: prompt.id, RequireBotReply: true})
+	if !strings.Contains(answer.text, "added #1") || !strings.Contains(answer.text, "11:00 UTC") || strings.Contains(answer.text, "Reply “done”") {
+		t.Fatalf("unexpected confirmation: %q", answer.text)
+	}
+	duplicate := requestAndSend(Message{ID: "second-follow-up", Body: "11am", ReplyTo: prompt.id, RequireBotReply: true})
+	if resolutions != 1 || !strings.Contains(duplicate.text, "already handled") {
+		t.Fatalf("old prompt was reused: attempts %d, reply %q", resolutions, duplicate.text)
+	}
+	tasks, err := s.TaskList(ctx)
+	if err != nil || len(tasks) != 1 || tasks[0].Title != title || tasks[0].Priority != 2 || tasks[0].RemindAt.Int64 != due.Unix() {
+		t.Fatalf("unexpected saved task: %+v (%v)", tasks, err)
+	}
+	var assigned string
+	if err := s.DB.QueryRowContext(ctx, `SELECT assignees FROM tasks WHERE channel=? AND id=1`, chat).Scan(&assigned); err != nil || assigned != encodeMentions([]string{assignee}) {
+		t.Fatalf("task assignee changed: %q (%v)", assigned, err)
+	}
 }
 
 func TestSelfReminderTagsSenderAndSupportsCompletion(t *testing.T) {
@@ -59,9 +135,9 @@ func TestSelfReminderTagsSenderAndSupportsCompletion(t *testing.T) {
 	stamp := time.Now().In(s.Location)
 	tomorrow := stamp.AddDate(0, 0, 1)
 	due := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 9, 0, 0, 0, s.Location)
-	s.AI = interpreterFunc(func(_ context.Context, message, quote string, _ time.Time, _ string, _ []string, _ int) (Action, error) {
-		if message != requested || quote != quoted {
-			t.Fatalf("unexpected reminder context: %q, %q", message, quote)
+	s.AI = interpreterFunc(func(_ context.Context, message string, quote ReplyContext, _ time.Time, _ string, _ []string, _ int) (Action, error) {
+		if message != requested || quote.QuotedTask != quoted {
+			t.Fatalf("unexpected reminder context: %q, %+v", message, quote)
 		}
 		return Action{Kind: CreateReminder, AssignToSender: true, Title: quoted, RemindAt: due.Format("2006-01-02 15:04"), Recipients: []int{0}}, nil
 	})
@@ -92,9 +168,9 @@ func TestSelfReminderTagsSenderAndSupportsCompletion(t *testing.T) {
 	if len(send.sent) != 1 || send.sent[0].chat != chat || len(send.sent[0].mentions) != 1 || send.sent[0].mentions[0] != sender {
 		t.Fatalf("reminder did not tag the sender in the original group: %+v", send.sent)
 	}
-	if err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: sender, ID: "done", TargetID: send.sent[0].id,
-		Reaction: true, Time: time.Now()}); err != nil {
-		t.Fatal(err)
+	if matched, err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: sender, ID: "done", TargetID: send.sent[0].id,
+		Reaction: true, Time: time.Now()}); err != nil || !matched {
+		t.Fatalf("task completion: %v (%v)", matched, err)
 	}
 	if more, err := s.process(ctx); !more || err != nil {
 		t.Fatalf("could not process completion: %v (%v)", more, err)
@@ -106,12 +182,67 @@ func TestSelfReminderTagsSenderAndSupportsCompletion(t *testing.T) {
 
 func TestQuestionWithoutAIKeepsTaskHelpExplicit(t *testing.T) {
 	s := &Service{WakeWord: "@ziqxy", Location: time.UTC}
-	if action, reply := s.interpret(t.Context(), "What is the distance between Jupiter and Earth?", "", time.Now(), nil, 0); action.Kind != "" ||
+	if action, reply := s.interpret(t.Context(), "What is the distance between Jupiter and Earth?", ReplyContext{}, time.Now(), nil, 0); action.Kind != "" ||
 		!strings.Contains(reply, "AI connected") || strings.Contains(reply, "/task") {
 		t.Fatalf("unexpected question fallback: %+v %q", action, reply)
 	}
-	if _, reply := s.interpret(t.Context(), "help", "", time.Now(), nil, 0); !strings.Contains(reply, "/task list") {
+	if _, reply := s.interpret(t.Context(), "help", ReplyContext{}, time.Now(), nil, 0); !strings.Contains(reply, "/task list") {
 		t.Fatalf("explicit help did not show the commands: %q", reply)
+	}
+}
+
+func TestBotReplyUsesStoredContextInTheSameChat(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat, other, private, sender = "111@g.us", "222@g.us", "111@lid", "111@lid"
+	const question, answer = "How do I change a reminder?", "You can reschedule an existing task."
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	addFoodPollTestGroup(t, s, other, "Other group", true)
+	var calls int
+	s.AI = interpreterFunc(func(_ context.Context, message string, reply ReplyContext, _ time.Time, _ string, _ []string, _ int) (Action, error) {
+		calls++
+		switch message {
+		case question:
+			return Action{Kind: Ask, Reply: answer}, nil
+		case "Can you explain that?":
+			if reply.BotMessage != answer || reply.EarlierRequest != question || reply.EarlierRequestAt == 0 {
+				t.Fatalf("unexpected context: %+v", reply)
+			}
+		case "Is there a deadline?":
+			if reply.BotMessage != "Food poll closes at noon." || reply.EarlierRequest != "" {
+				t.Fatalf("unexpected scheduled message context: %+v", reply)
+			}
+		default:
+			t.Fatalf("unaddressed message reached AI: %q", message)
+		}
+		return Action{Kind: Ask, Reply: "Here’s how."}, nil
+	})
+	request := func(m Message, wantReply bool) {
+		t.Helper()
+		m.Sender, m.Time = sender, time.Now()
+		if err := s.Enqueue(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if more, err := s.process(ctx); err != nil || more != wantReply {
+			t.Fatalf("process %q: %v (%v)", m.ID, more, err)
+		}
+		if sent, err := s.sendReply(ctx); err != nil || sent != wantReply {
+			t.Fatalf("send %q: %v (%v)", m.ID, sent, err)
+		}
+	}
+	request(Message{Channel: chat, ID: "question", Body: question}, true)
+	answerID := send.sent[0].id
+	request(Message{Channel: other, ID: "foreign", Body: "Can you explain that?", ReplyTo: answerID, RequireBotReply: true}, false)
+	request(Message{Channel: chat, ID: "follow-up", Body: "Can you explain that?", ReplyTo: answerID, BotQuote: "Use the stored answer", RequireBotReply: true}, true)
+	request(Message{Channel: chat, ID: "food-poll-reply", Body: "Is there a deadline?", ReplyTo: "food-poll", BotQuote: "Food poll closes at noon.", RequireBotReply: true}, true)
+	request(Message{Channel: private, ID: "private-question", Body: question, Personal: true}, true)
+	request(Message{Channel: private, ID: "private-follow-up", Body: "Can you explain that?", ReplyTo: send.sent[3].id, Personal: true, RequireBotReply: true}, true)
+	request(Message{Channel: private, ID: "unknown-private", Body: "Do it again", ReplyTo: "verification-reply", BotQuote: "Verification data", Personal: true, RequireBotReply: true}, false)
+	if calls != 5 || send.sent[4].chat != private {
+		t.Fatalf("AI calls %d, sends %+v", calls, send.sent)
+	}
+	if matched, err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: sender, ID: "done", TargetID: answerID, Time: time.Now()}); err != nil || matched {
+		t.Fatalf("ordinary bot answer matched task completion: %v (%v)", matched, err)
 	}
 }
 
@@ -137,7 +268,7 @@ func TestAmbiguousMeetingAsksForMissingSchedule(t *testing.T) {
 	}
 }
 
-func (f *fakeAI) Interpret(_ context.Context, text, _ string, _ time.Time, _ string, history []string, _ int) (Action, error) {
+func (f *fakeAI) Interpret(_ context.Context, text string, _ ReplyContext, _ time.Time, _ string, history []string, _ int) (Action, error) {
 	f.sentHistory = append(f.sentHistory, history)
 	if strings.Contains(text, "BSNL") {
 		return Action{Kind: Create, Title: "Pay BSNL WiFi", Payment: true, Recipients: []int{0}}, nil

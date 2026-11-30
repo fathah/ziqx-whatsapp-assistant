@@ -42,7 +42,7 @@ func TestCreateTaskWithExplicitPriority(t *testing.T) {
 			ctx := t.Context()
 			const chat = "111@g.us"
 			addFoodPollTestGroup(t, s, chat, "Crew", true)
-			s.AI = interpreterFunc(func(_ context.Context, text, _ string, _ time.Time, _ string, _ []string, _ int) (Action, error) {
+			s.AI = interpreterFunc(func(_ context.Context, text string, _ ReplyContext, _ time.Time, _ string, _ []string, _ int) (Action, error) {
 				if tc.aiText == "" || text != tc.aiText {
 					t.Fatalf("unexpected request to AI: %q", text)
 				}
@@ -135,8 +135,8 @@ func TestTaskReminderFollowUps(t *testing.T) {
 				t.Fatalf("follow-up after reassignment: %+v", sender.sent)
 			}
 			// The current assignee can still complete the task from the first reminder.
-			if err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: current, ID: "done", TargetID: sender.sent[0].id, Reaction: true, Time: time.Now()}); err != nil {
-				t.Fatal(err)
+			if matched, err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: current, ID: "done", TargetID: sender.sent[0].id, Reaction: true, Time: time.Now()}); err != nil || !matched {
+				t.Fatalf("task completion: %v (%v)", matched, err)
 			}
 			process()
 			makeDue()
@@ -213,6 +213,60 @@ func TestManualPriorityChangeUpdatesOnlyPendingFollowUps(t *testing.T) {
 	command(chat, "change task #1 to P3", "No open task #1 in this group.")
 	command(other, "change task #1 to P3", "Task #1 is now P3.")
 	assertTask(other, 3, 0)
+}
+
+func TestPriorityReplyChangesTheLinkedTask(t *testing.T) {
+	s, sender, _ := testService(t)
+	s.AI = nil
+	ctx := t.Context()
+	const chat, other = "111@g.us", "222@g.us"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	addFoodPollTestGroup(t, s, other, "Directors", true)
+	if _, err := s.DB.ExecContext(ctx, `UPDATE channels SET next_task=4`); err != nil {
+		t.Fatal(err)
+	}
+	command := func(channel, id, body, target, want string, mentions ...string) {
+		t.Helper()
+		if err := s.Enqueue(ctx, Message{Channel: channel, Sender: "111@lid", ID: id, Body: body,
+			ReplyTo: target, RequireBotReply: target != "", Mentions: mentions, Time: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if more, err := s.process(ctx); err != nil || more != (want != "") {
+			t.Fatalf("process %q: %v (%v)", id, more, err)
+		}
+		if want != "" {
+			if sent, err := s.sendReply(ctx); err != nil || !sent || !strings.Contains(sender.sent[len(sender.sent)-1].text, want) {
+				t.Fatalf("reply to %q did not contain %q: %+v (%v)", id, want, sender.sent, err)
+			}
+		}
+	}
+
+	command(chat, "add", "/task add Pay the bill", "", "added #4", "222@lid")
+	if strings.Contains(sender.sent[0].text, "Reply “done”") {
+		t.Fatalf("scheduling confirmation included completion instructions: %q", sender.sent[0].text)
+	}
+	assignment := sender.sent[0].id
+	command(other, "add-other", "/task add Other task", "", "added #4")
+	command(other, "cross-group", "set this as P1", assignment, "")
+	command(chat, "unlinked", "set this as P1", "unrelated-message", "")
+	command(chat, "invalid", "set this as P6", assignment, "Choose a priority from P1 to P5.")
+	command(chat, "priority", "set this as P1??", assignment, "Task #4 is now P1.")
+	if tasks, err := s.TaskList(ctx); err != nil || len(tasks) != 2 || tasks[0].Channel != chat || tasks[0].Priority != 1 || tasks[1].Priority != DefaultTaskPriority {
+		t.Fatalf("priorities after replying to the assignment: %+v (%v)", tasks, err)
+	}
+
+	if _, err := s.DB.ExecContext(ctx, `UPDATE reminders SET retry_at=1 WHERE channel=? AND task_id=4`, chat); err != nil {
+		t.Fatal(err)
+	}
+	before := len(sender.sent)
+	if err := s.Reminders(ctx); err != nil || len(sender.sent) != before+1 || !strings.Contains(sender.sent[before].text, "Reply “done” or react ✅") {
+		t.Fatalf("send task reminder: %+v (%v)", sender.sent[before:], err)
+	}
+	command(chat, "reply-to-reminder", "change this to P2", sender.sent[before].id, "Task #4 is now P2.")
+	if tasks, err := s.TaskList(ctx); err != nil || len(tasks) != 2 || tasks[0].Priority != 2 || !tasks[0].SentAt.Valid || !tasks[0].RemindAt.Valid ||
+		tasks[0].RemindAt.Int64-tasks[0].SentAt.Int64 != 6*3600 {
+		t.Fatalf("follow-up after replying to the reminder: %+v (%v)", tasks, err)
+	}
 }
 
 func TestOpenDatabaseUpgradesExistingTaskWithoutRestartingSentReminder(t *testing.T) {

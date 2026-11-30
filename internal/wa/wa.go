@@ -28,7 +28,7 @@ import (
 type Receiver interface {
 	authReplyQueue
 	Enqueue(context.Context, group.Message) error
-	EnqueueTaskCompletion(context.Context, group.TaskCompletion) error
+	EnqueueTaskCompletion(context.Context, group.TaskCompletion) (bool, error)
 	ObserveGroup(context.Context, string, string, bool) error
 	BindAccount(context.Context, string) error
 	TracksFoodPoll(context.Context, string, string, time.Time) (bool, error)
@@ -226,13 +226,14 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver, authCallback 
 					}
 					return err == nil
 				}
-				if matched, err := receiveTaskCompletion(ctx, client, receiver, e, ownPhone, client.Store.GetLID().ToNonAD()); matched {
+				currentLID := client.Store.GetLID().ToNonAD()
+				if matched, err := receiveTaskCompletion(ctx, client, receiver, e, ownPhone, currentLID); matched || err != nil {
 					if err != nil {
 						a.log.Warn("task completion could not be saved", "error", err)
 					}
 					return err == nil
 				}
-				message, ok := a.inbound(e, ownPhone, ownLID)
+				message, ok := a.inbound(e, ownPhone, currentLID)
 				if !ok {
 					return true
 				}
@@ -370,7 +371,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	}
 	extended := event.Message.GetExtendedTextMessage()
 	original := textBody(event.Message)
-	if strings.TrimSpace(original) == "" {
+	if strings.TrimSpace(original) == "" || personal && isAuthCode(original) {
 		return group.Message{}, false
 	}
 	// Only native WhatsApp tags may become actionable member markers.
@@ -396,30 +397,46 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 			}
 		}
 	}
-	if !called {
-		return group.Message{}, false
-	}
 	sender := info.Sender.ToNonAD()
 	chat := info.Chat.ToNonAD()
+	quote := extended.GetContextInfo()
+	remote := quote.GetRemoteJID()
 	if personal {
 		preferred := info.SenderAlt.ToNonAD()
 		if chat.Server == types.DefaultUserServer && preferred.Server == types.HiddenUserServer && preferred.User != "" {
+			if remote == chat.String() {
+				remote = preferred.String()
+			}
 			chat = preferred
 		}
 		sender = chat
 		mentions = nil
 	}
 	body = strings.TrimRight(strings.TrimLeft(strings.TrimSpace(body), " ,.!?:;"), " ,.!:;")
+	var replyTo, botQuote string
+	if isBotMessageTarget(chat.String(), quote.GetStanzaID(), remote, quote.GetParticipant(), ownPhone, ownLID) {
+		replyTo = quote.GetStanzaID()
+		if !personal && quote.GetParticipant() != "" {
+			quoted := quote.GetQuotedMessage()
+			botQuote = strings.TrimSpace(numericMention.ReplaceAllString(textBody(quoted), "a group member"))
+			if botQuote == "" {
+				botQuote = quoted.GetPollCreationMessageV6().GetName()
+			}
+		}
+	}
+	if !called && replyTo == "" {
+		return group.Message{}, false
+	}
 	var quotedTask string
-	if !personal && group.UsesQuotedTask(body) {
-		quote := extended.GetContextInfo()
-		if remote := quote.GetRemoteJID(); quote.GetStanzaID() != "" && (remote == "" || remote == chat.String()) {
+	if called && !personal && group.UsesQuotedTask(body) {
+		if quote.GetStanzaID() != "" && (remote == "" || remote == chat.String()) {
 			quotedTask = strings.TrimSpace(numericMention.ReplaceAllString(textBody(quote.GetQuotedMessage()), "a group member"))
 		}
 	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
-		Original: original, Body: body, QuotedTask: quotedTask, Mentions: mentions, Personal: personal,
+		Original: original, Body: body, QuotedTask: quotedTask, ReplyTo: replyTo, BotQuote: botQuote,
+		Mentions: mentions, Personal: personal, RequireBotReply: !called,
 	}, true
 }
 
