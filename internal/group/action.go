@@ -79,7 +79,7 @@ var (
 	taskIDs                = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
 	reassignment           = regexp.MustCompile(`(?i)^(?:please\s+)?(reassign|assign|change|move)\s+(?:the\s+)?(?:task\s+)?#?([1-9][0-9]*)(?:\s+(.*))?$`)
 	priorityChange         = regexp.MustCompile(`(?i)^(?:please )?(?:change|set) (?:the )?task #?([0-9]+) (?:priority )?to p([0-9]+)$`)
-	priorityReply          = regexp.MustCompile(`(?i)^(?:please )?(?:set|change) (?:this(?: task)?|it) (?:as|to) (p[0-9]+)$`)
+	priorityReply          = regexp.MustCompile(`(?i)^(?:please )?(?:set|change)(?: (?:this(?: task)?|it|(?:the )?priority))? (?:as|to) (p[0-9]+)$`)
 	priorityTaskRequest    = regexp.MustCompile(`(?i)^((?:please\s+)?(?:add|create)\s+)(?:an?\s+)?p([0-9]+)\s+task(\s|:|$)`)
 	priorityCode           = regexp.MustCompile(`(?i)^p([0-9]+)$`)
 	memberTarget           = regexp.MustCompile(`^\[member ([1-9][0-9]*)\]`)

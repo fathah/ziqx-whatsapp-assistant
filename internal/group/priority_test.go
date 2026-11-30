@@ -250,7 +250,7 @@ func TestPriorityReplyChangesTheLinkedTask(t *testing.T) {
 	command(other, "cross-group", "set this as P1", assignment, "")
 	command(chat, "unlinked", "set this as P1", "unrelated-message", "")
 	command(chat, "invalid", "set this as P6", assignment, "Choose a priority from P1 to P5.")
-	command(chat, "priority", "set this as P1??", assignment, "Task #4 is now P1.")
+	command(chat, "priority", "change to p1", assignment, "Task #4 is now P1. Next reminder at ")
 	if tasks, err := s.TaskList(ctx); err != nil || len(tasks) != 2 || tasks[0].Channel != chat || tasks[0].Priority != 1 || tasks[1].Priority != DefaultTaskPriority {
 		t.Fatalf("priorities after replying to the assignment: %+v (%v)", tasks, err)
 	}
@@ -262,14 +262,14 @@ func TestPriorityReplyChangesTheLinkedTask(t *testing.T) {
 	if err := s.Reminders(ctx); err != nil || len(sender.sent) != before+1 || !strings.Contains(sender.sent[before].text, "Reply “done” or react ✅") {
 		t.Fatalf("send task reminder: %+v (%v)", sender.sent[before:], err)
 	}
-	command(chat, "reply-to-reminder", "change this to P2", sender.sent[before].id, "Task #4 is now P2.")
-	if tasks, err := s.TaskList(ctx); err != nil || len(tasks) != 2 || tasks[0].Priority != 2 || !tasks[0].SentAt.Valid || !tasks[0].RemindAt.Valid ||
-		tasks[0].RemindAt.Int64-tasks[0].SentAt.Int64 != 6*3600 {
+	command(chat, "reply-to-reminder", "change to p3", sender.sent[before].id, "Task #4 is now P3. Next reminder at ")
+	if tasks, err := s.TaskList(ctx); err != nil || len(tasks) != 2 || tasks[0].Priority != 3 || !tasks[0].SentAt.Valid || !tasks[0].RemindAt.Valid ||
+		tasks[0].RemindAt.Int64-tasks[0].SentAt.Int64 != 12*3600 {
 		t.Fatalf("follow-up after replying to the reminder: %+v (%v)", tasks, err)
 	}
 }
 
-func TestOpenDatabaseUpgradesExistingTaskWithoutRestartingSentReminder(t *testing.T) {
+func TestLegacyReminderRestartsOnlyAfterPriorityChange(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "assistant.db")
 	oldSchema := strings.Replace(Schema, taskPriorityColumn+",", "", 1)
@@ -278,9 +278,9 @@ func TestOpenDatabaseUpgradesExistingTaskWithoutRestartingSentReminder(t *testin
 		t.Fatal(err)
 	}
 	_, err = oldDB.ExecContext(ctx, `INSERT INTO channels (jid, approved) VALUES ('111@g.us', 1);
-		INSERT INTO tasks (channel, id, title, assignees, payment) VALUES ('111@g.us', 1, 'Old task', '[]', 0);
+		INSERT INTO tasks (channel, id, title, assignees, payment) VALUES ('111@g.us', 1, 'Old task', '["222@lid"]', 0);
 		INSERT INTO reminders (channel, id, task_id, title, due_at, timezone, assignees, payment, message_id, sent_at)
-		VALUES ('111@g.us', 1, 1, 'Old task', 1, 'UTC', '[]', 0, 'old-reminder', 2);`)
+		VALUES ('111@g.us', 1, 1, 'Old task', 1, 'UTC', '["333@lid"]', 0, 'old-reminder', 2);`)
 	oldDB.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -290,9 +290,29 @@ func TestOpenDatabaseUpgradesExistingTaskWithoutRestartingSentReminder(t *testin
 		t.Fatal(err)
 	}
 	defer db.Close()
-	s := &Service{DB: db}
+	sender := &fakeSender{}
+	s := &Service{DB: db, Sender: sender, Location: time.UTC}
 	tasks, err := s.TaskList(ctx)
 	if err != nil || len(tasks) != 1 || tasks[0].Priority != DefaultTaskPriority || tasks[0].RemindAt.Valid || !tasks[0].SentAt.Valid {
 		t.Fatalf("existing task after upgrade: %+v (%v)", tasks, err)
+	}
+	if err := s.Enqueue(ctx, Message{Channel: "111@g.us", Sender: "555@lid", ID: "priority-change", Body: "change to p1",
+		ReplyTo: "old-reminder", RequireBotReply: true, Time: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if more, err := s.process(ctx); err != nil || !more {
+		t.Fatalf("process legacy priority change: %v (%v)", more, err)
+	}
+	if sent, err := s.sendReply(ctx); err != nil || !sent || len(sender.sent) != 1 || sender.sent[0].text != "Task #1 is now P1. A reminder is due now." {
+		t.Fatalf("priority confirmation: %+v (%v)", sender.sent, err)
+	}
+	if err := s.Reminders(ctx); err != nil || len(sender.sent) != 2 || sender.sent[1].id == "old-reminder" ||
+		len(sender.sent[1].mentions) != 1 || sender.sent[1].mentions[0] != "222@lid" {
+		t.Fatalf("legacy follow-up did not use a fresh message ID and current assignee: %+v (%v)", sender.sent, err)
+	}
+	tasks, err = s.TaskList(ctx)
+	if err != nil || len(tasks) != 1 || tasks[0].Priority != 1 || !tasks[0].RemindAt.Valid || !tasks[0].SentAt.Valid ||
+		tasks[0].RemindAt.Int64-tasks[0].SentAt.Int64 != 3600 {
+		t.Fatalf("existing task after follow-up: %+v (%v)", tasks, err)
 	}
 }

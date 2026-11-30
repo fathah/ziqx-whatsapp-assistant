@@ -43,9 +43,9 @@ Say `@ziqxy add a P1 task to pay the bill tomorrow at 9am` to set the priority w
 | P4 | Medium or routine | 24 hours |
 | P5 | Low | 24 hours |
 
-Tasks default to P4 when Jev is unavailable or returns no priority. Existing tasks get P4. A reminder already sent before the upgrade can be scheduled again with `/task remind`. Follow-ups apply to tasks with a scheduled reminder.
+Tasks default to P4 when Jev is unavailable or returns no priority. Existing tasks get P4. For an open task whose reminder was sent before follow-ups were introduced, a priority change restarts follow-ups. You can also set a new time with `/task remind`.
 
-Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. You can also use WhatsApp **Reply** on Ziqxy’s task confirmation, assignment message, or reminder and send `set this as P1`. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending.
+Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. You can also use WhatsApp **Reply** on Ziqxy’s task confirmation, assignment message, or reminder and send `change to P1`. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending. If the new interval has already elapsed, the reminder is due at the next scheduler check.
 
 The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
 

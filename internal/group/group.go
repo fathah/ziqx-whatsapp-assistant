@@ -609,20 +609,40 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		}
 		return fmt.Sprintf("Done, task #%d is for %s now.", a.TaskID, audience), err
 	case ChangePriority:
-		result, err := tx.ExecContext(ctx, `UPDATE tasks SET priority=? WHERE channel=? AND id=? AND completed_at IS NULL`, a.Priority, channel, a.TaskID)
+		var assigned string
+		err := tx.QueryRowContext(ctx, `UPDATE tasks SET priority=? WHERE channel=? AND id=? AND completed_at IS NULL
+			RETURNING assignees`, a.Priority, channel, a.TaskID).Scan(&assigned)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), nil
+		}
 		if err != nil {
 			return "", err
 		}
-		count, err := result.RowsAffected()
-		if count == 0 || err != nil {
-			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), err
-		}
+		// A legacy reminder keeps its sent message ID until an explicit priority change restarts it.
 		seconds := followUpHours(a.Priority) * 3600
 		_, err = tx.ExecContext(ctx, `UPDATE reminders SET due_at=sent_at+?,
-			retry_at=MAX(sent_at+?, CASE WHEN attempts>0 AND retry_at>due_at THEN retry_at ELSE 0 END)
-			WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND retry_at IS NOT NULL AND sent_at IS NOT NULL`,
-			seconds, seconds, channel, a.TaskID)
-		return fmt.Sprintf("Task #%d is now P%d.", a.TaskID, a.Priority), err
+			retry_at=MAX(sent_at+?, CASE WHEN attempts>0 AND retry_at>due_at THEN retry_at ELSE 0 END),
+			message_id=CASE WHEN retry_at IS NULL THEN ? ELSE message_id END, assignees=?
+			WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND sent_at IS NOT NULL`,
+			seconds, seconds, s.Sender.NewMessageID(), assigned, channel, a.TaskID)
+		if err != nil {
+			return "", err
+		}
+		var next sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(retry_at) FROM reminders WHERE channel=? AND task_id=? AND cancelled_at IS NULL`,
+			channel, a.TaskID).Scan(&next); err != nil {
+			return "", err
+		}
+		text := fmt.Sprintf("Task #%d is now P%d.", a.TaskID, a.Priority)
+		switch {
+		case !next.Valid:
+			text += " Set a reminder time to start follow-ups."
+		case next.Int64 <= now:
+			text += " A reminder is due now."
+		default:
+			text += " Next reminder at " + time.Unix(next.Int64, 0).In(s.Location).Format("2006-01-02 15:04 MST") + "."
+		}
+		return text, nil
 	case Complete:
 		return completeTask(ctx, tx, channel, a.TaskID, now)
 	case CancelReminder:
