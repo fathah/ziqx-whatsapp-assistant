@@ -32,6 +32,20 @@ Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp men
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
 
+Say `@ziqxy add a P1 task to pay the bill tomorrow at 9am` to set the priority when creating a task. You can specify P1 through P5. When you leave out the priority, Jev assigns one based on the task's importance and urgency. The first reminder goes out at the scheduled time. Follow-ups repeat while the task is open, with the interval measured from the last successful send.
+
+| Priority | Task type | Follow-up interval |
+| --- | --- | --- |
+| P1 | Critical or high and urgent | 1 hour |
+| P2 | High, with no immediate urgency | 6 hours |
+| P3 | Medium importance with a meaningful deadline, dependency, or impact | 12 hours |
+| P4 | Medium or routine | 24 hours |
+| P5 | Low | 24 hours |
+
+Tasks default to P4 when Jev is unavailable or returns no priority. Existing tasks get P4. A reminder already sent before the upgrade can be scheduled again with `/task remind`. Follow-ups apply to tasks with a scheduled reminder.
+
+Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending.
+
 The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
 
 ### ZIQX Crew food polls
@@ -50,6 +64,8 @@ Prefix these with the wake word. They work without AI keys.
 | --- | --- |
 | `/task add TITLE` | Add a task |
 | `/task add TITLE \| YYYY-MM-DD HH:MM` | Add a task with a reminder |
+| `/task add TITLE \| P1` | Add a task with an explicit priority |
+| `/task add TITLE \| YYYY-MM-DD HH:MM \| P1` | Add a task with a reminder and an explicit priority |
 | `/task list` | Show open tasks in this group |
 | `/task done ID` | Complete a task and stop its pending reminder |
 | `/task remind ID \| YYYY-MM-DD HH:MM` | Set or change a task reminder |
@@ -63,7 +79,7 @@ Task and reminder IDs belong to the group. Dates use `TIMEZONE`, which defaults 
 
 ### AI providers
 
-Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.typesafe.ai/api/system-one). Jev produces typed choices for intent and payment classification. Set `TEXT_API_BASE_URL` to the base path before `/chat/completions`, plus `TEXT_API_MODEL` and the provider's API key if required. The text provider returns structured JSON for task fields and answers. Use `TEXT_API_JSON_MODE=json_object` if the endpoint supports JSON mode without JSON Schema. Group members’ text is sent only on an addressed request. The Go service controls which operations are available and validates every action before execution. Neither provider receives verification data or access to shell, SQL, or cron execution.
+Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.typesafe.ai/api/system-one). Jev produces typed choices for intent, payment, and task priority. Set `TEXT_API_BASE_URL` to the base path before `/chat/completions`, plus `TEXT_API_MODEL` and the provider's API key if required. The text provider returns structured JSON for task fields and answers. Use `TEXT_API_JSON_MODE=json_object` if the endpoint supports JSON mode without JSON Schema. Group members’ text is sent only on an addressed request. The Go service controls which operations are available and validates every action before execution. Neither provider receives verification data or access to shell, SQL, or cron execution.
 
 ## Optional Ziqx Auth callback
 

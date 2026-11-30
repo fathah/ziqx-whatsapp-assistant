@@ -10,7 +10,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ziqx/whatsapp-assistant/internal/sqlite"
 )
+
+const taskPriorityColumn = `priority INTEGER NOT NULL DEFAULT 4 CHECK (priority BETWEEN 1 AND 5)`
 
 const Schema = `
 CREATE TABLE IF NOT EXISTS channels (
@@ -30,6 +34,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     completed_at INTEGER,
     assignees TEXT NOT NULL,
     payment INTEGER NOT NULL,
+    ` + taskPriorityColumn + `,
     PRIMARY KEY (channel, id)
 );
 CREATE TABLE IF NOT EXISTS reminders (
@@ -89,6 +94,23 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
 );
 ` + foodPollSchema + authReplySchema + taskCompletionSchema
 
+func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
+	db, err := sqlite.Open(ctx, path, Schema)
+	if err != nil {
+		return nil, err
+	}
+	var hasPriority bool
+	err = db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('tasks') WHERE name='priority')`).Scan(&hasPriority)
+	if err == nil && !hasPriority {
+		_, err = db.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN `+taskPriorityColumn)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
 type Sender interface {
 	Ready() bool
 	NewMessageID() string
@@ -118,6 +140,7 @@ type Task struct {
 	Channel  string
 	ID       int64
 	Title    string
+	Priority int
 	RemindAt sql.NullInt64
 	SentAt   sql.NullInt64
 }
@@ -173,7 +196,8 @@ func (s *Service) SetPaused(ctx context.Context, paused bool) error {
 }
 
 func (s *Service) TaskList(ctx context.Context) ([]Task, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT t.channel, t.id, t.title, r.due_at, r.sent_at FROM tasks t
+	rows, err := s.DB.QueryContext(ctx, `SELECT t.channel, t.id, t.title, t.priority,
+		CASE WHEN r.retry_at IS NOT NULL THEN r.due_at END, r.sent_at FROM tasks t
 		LEFT JOIN reminders r ON t.channel=r.channel AND t.id=r.task_id AND r.cancelled_at IS NULL
 		WHERE t.completed_at IS NULL ORDER BY t.channel, t.id DESC LIMIT 100`)
 	if err != nil {
@@ -183,7 +207,7 @@ func (s *Service) TaskList(ctx context.Context) ([]Task, error) {
 	var tasks []Task
 	for rows.Next() {
 		var task Task
-		if err := rows.Scan(&task.Channel, &task.ID, &task.Title, &task.RemindAt, &task.SentAt); err != nil {
+		if err := rows.Scan(&task.Channel, &task.ID, &task.Title, &task.Priority, &task.RemindAt, &task.SentAt); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, task)
@@ -248,6 +272,9 @@ func (s *Service) interpret(ctx context.Context, body, quotedTask string, now ti
 		return Action{}, s.help()
 	case strings.EqualFold(command, "/task"):
 		a, err := parseCommand(rest)
+		if errors.Is(err, errInvalidTaskPriority) {
+			return Action{}, err.Error()
+		}
 		if err != nil {
 			return Action{}, s.help()
 		}
@@ -255,6 +282,9 @@ func (s *Service) interpret(ctx context.Context, body, quotedTask string, now ti
 			a.Recipients = append(a.Recipients, index)
 		}
 		return a, ""
+	}
+	if action, reply := parsePriorityChange(body); action.Kind != "" || reply != "" {
+		return action, reply
 	}
 	if action, reply := parseReassignment(body, mentionCount); action.Kind != "" || reply != "" {
 		return action, reply
@@ -265,10 +295,14 @@ func (s *Service) interpret(ctx context.Context, body, quotedTask string, now ti
 	if reply := casualReply(body); reply != "" {
 		return Action{}, reply
 	}
+	taskText, priority, err := parsePriorityTaskRequest(body)
+	if err != nil {
+		return Action{}, err.Error()
+	}
 	if s.AI == nil {
 		return Action{}, "I need my AI connected before I can answer that."
 	}
-	a, err := s.AI.Interpret(ctx, body, quotedTask, now.In(s.Location), s.Location.String(), history, mentionCount)
+	a, err := s.AI.Interpret(ctx, taskText, quotedTask, now.In(s.Location), s.Location.String(), history, mentionCount)
 	switch {
 	case errors.Is(err, ErrNoAction):
 		return Action{}, ""
@@ -288,6 +322,15 @@ func (s *Service) interpret(ctx context.Context, body, quotedTask string, now ti
 		}
 		return Action{}, answer
 	}
+	if priority != 0 {
+		switch a.Kind {
+		case OneTimeReminder:
+			a.Kind = CreateReminder
+			fallthrough
+		case Create, CreateReminder:
+			a.Priority = priority
+		}
+	}
 	return a, ""
 }
 
@@ -304,7 +347,7 @@ func casualReply(body string) string {
 }
 
 func (s *Service) help() string {
-	return fmt.Sprintf("Hey! Try %s /task list, /task add <title> [| YYYY-MM-DD HH:MM], /task done <id>, /task remind <id> | YYYY-MM-DD HH:MM, /task once YYYY-MM-DD HH:MM | <title>, /task annual MM-DD [HH:MM] | <title>, /task reminders, /task cancel-reminder <id>, or /task memory [search]. Reminder times use %s.", s.WakeWord, s.Location)
+	return fmt.Sprintf("Hey! Try %s /task list, /task add <title> [| YYYY-MM-DD HH:MM] [| P1–P5], /task done <id>, /task remind <id> | YYYY-MM-DD HH:MM, /task once YYYY-MM-DD HH:MM | <title>, /task annual MM-DD [HH:MM] | <title>, /task reminders, /task cancel-reminder <id>, or /task memory [search]. To change priority, say %s change task #1 to P1. Reminder times use %s.", s.WakeWord, s.WakeWord, s.Location)
 }
 
 func (s *Service) process(ctx context.Context) (bool, error) {
@@ -367,6 +410,8 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 				output = "I couldn’t save that. Try it with a short title or the task number."
 			} else if err != nil {
 				output = err.Error()
+			} else if (action.Kind == Create || action.Kind == CreateReminder) && !validTaskPriority(action.Priority) {
+				action.Priority = s.classifyTaskPriority(ctx, action.Title)
 			}
 		}
 	}
@@ -441,14 +486,15 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		if err != nil {
 			return "", err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO tasks (channel, id, title, assignees, payment) VALUES (?, ?, ?, ?, ?)`, channel, id, a.Title, assignees, a.Payment)
+		_, err = tx.ExecContext(ctx, `INSERT INTO tasks (channel, id, title, assignees, payment, priority) VALUES (?, ?, ?, ?, ?, ?)`,
+			channel, id, a.Title, assignees, a.Payment, a.Priority)
 		if err == nil {
 			err = linkTaskReply(ctx, tx, channel, replyID, id)
 		}
 		if err == nil && reminder > 0 {
 			_, err = s.putReminder(ctx, tx, channel, Reminder{TaskID: sql.NullInt64{Int64: id, Valid: true}, Title: a.Title, DueAt: reminder, Assignees: assignees, Payment: a.Payment})
 		}
-		text := fmt.Sprintf("Got it, added #%d for %s · %s%s", id, audience, a.Title, s.reminderText(reminder))
+		text := fmt.Sprintf("Got it, added #%d for %s · %s · P%d%s", id, audience, a.Title, a.Priority, s.reminderText(reminder))
 		if assignees != "[]" {
 			text += "\nReply “done” here when it’s finished."
 		}
@@ -482,12 +528,27 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		if count == 0 || err != nil {
 			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE reminders SET assignees=? WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND sent_at IS NULL`,
+		_, err = tx.ExecContext(ctx, `UPDATE reminders SET assignees=? WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND retry_at IS NOT NULL`,
 			assignees, channel, a.TaskID)
 		if err == nil {
 			err = linkTaskReply(ctx, tx, channel, replyID, a.TaskID)
 		}
 		return fmt.Sprintf("Done, task #%d is for %s now.", a.TaskID, audience), err
+	case ChangePriority:
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET priority=? WHERE channel=? AND id=? AND completed_at IS NULL`, a.Priority, channel, a.TaskID)
+		if err != nil {
+			return "", err
+		}
+		count, err := result.RowsAffected()
+		if count == 0 || err != nil {
+			return fmt.Sprintf("No open task #%d in this group.", a.TaskID), err
+		}
+		seconds := followUpHours(a.Priority) * 3600
+		_, err = tx.ExecContext(ctx, `UPDATE reminders SET due_at=sent_at+?,
+			retry_at=MAX(sent_at+?, CASE WHEN attempts>0 AND retry_at>due_at THEN retry_at ELSE 0 END)
+			WHERE channel=? AND task_id=? AND cancelled_at IS NULL AND retry_at IS NOT NULL AND sent_at IS NOT NULL`,
+			seconds, seconds, channel, a.TaskID)
+		return fmt.Sprintf("Task #%d is now P%d.", a.TaskID, a.Priority), err
 	case Complete:
 		return completeTask(ctx, tx, channel, a.TaskID, now)
 	case CancelReminder:
@@ -513,8 +574,8 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 }
 
 func (s *Service) list(ctx context.Context, tx *sql.Tx, channel string) (string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT t.id, t.title, COALESCE(r.due_at,0), r.sent_at FROM tasks t
-		LEFT JOIN reminders r ON t.channel=r.channel AND t.id=r.task_id AND r.cancelled_at IS NULL
+	rows, err := tx.QueryContext(ctx, `SELECT t.id, t.title, t.priority, COALESCE(r.due_at,0) FROM tasks t
+		LEFT JOIN reminders r ON t.channel=r.channel AND t.id=r.task_id AND r.cancelled_at IS NULL AND r.retry_at IS NOT NULL
 		WHERE t.channel=? AND t.completed_at IS NULL ORDER BY t.id DESC LIMIT 16`, channel)
 	if err != nil {
 		return "", err
@@ -523,19 +584,16 @@ func (s *Service) list(ctx context.Context, tx *sql.Tx, channel string) (string,
 	var lines []string
 	for rows.Next() {
 		var id, deadline int64
-		var sent sql.NullInt64
+		var priority int
 		var title string
-		if err := rows.Scan(&id, &title, &deadline, &sent); err != nil {
+		if err := rows.Scan(&id, &title, &priority, &deadline); err != nil {
 			return "", err
 		}
 		if len(lines) == 15 {
 			lines = append(lines, "More open tasks are available in the dashboard.")
 			break
 		}
-		if sent.Valid {
-			deadline = 0
-		}
-		lines = append(lines, fmt.Sprintf("#%d · %s%s", id, title, s.reminderText(deadline)))
+		lines = append(lines, fmt.Sprintf("#%d · %s · P%d%s", id, title, priority, s.reminderText(deadline)))
 	}
 	if len(lines) == 0 {
 		return "There are no open tasks in this group.", rows.Err()

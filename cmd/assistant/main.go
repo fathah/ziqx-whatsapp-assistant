@@ -63,7 +63,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return fmt.Errorf("open admin database: %w", err)
 	}
 	defer adminDB.Close()
-	groupDB, err := sqlite.Open(ctx, filepath.Join(cfg.dataDir, "assistant.db"), group.Schema)
+	groupDB, err := group.OpenDatabase(ctx, filepath.Join(cfg.dataDir, "assistant.db"))
 	if err != nil {
 		return fmt.Errorf("open assistant database: %w", err)
 	}

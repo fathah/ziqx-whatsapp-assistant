@@ -92,6 +92,9 @@ func TestTaskCompletionShortcuts(t *testing.T) {
 		}
 		reminderID := sender.sent[len(sender.sent)-1].id
 		if useLegacyReminder {
+			if _, err := s.DB.ExecContext(ctx, `UPDATE reminders SET message_id=?, due_at=sent_at, retry_at=NULL WHERE channel=? AND task_id=?`, reminderID, chat, taskID); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := s.DB.ExecContext(ctx, `DELETE FROM task_messages WHERE channel=? AND message_id=?`, chat, reminderID); err != nil {
 				t.Fatal(err)
 			}

@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS task_messages (
     FOREIGN KEY (channel, task_id) REFERENCES tasks(channel, id)
 );
 INSERT OR IGNORE INTO task_messages (channel, message_id, task_id, reminder)
-    SELECT channel, message_id, task_id, 1 FROM reminders WHERE task_id IS NOT NULL AND sent_at IS NOT NULL;
+    SELECT channel, message_id, task_id, 1 FROM reminders WHERE task_id IS NOT NULL AND due_at<=sent_at;
 CREATE TABLE IF NOT EXISTS task_completion_events (
     inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq),
     task_id INTEGER NOT NULL,

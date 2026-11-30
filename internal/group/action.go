@@ -25,6 +25,7 @@ const (
 	Memory          Kind = "memory"
 	Reschedule      Kind = "reschedule"
 	Reassign        Kind = "reassign"
+	ChangePriority  Kind = "change_priority"
 	Complete        Kind = "complete"
 	List            Kind = "list"
 )
@@ -33,6 +34,7 @@ type Action struct {
 	Kind            Kind
 	Title           string
 	TaskID          int64
+	Priority        int
 	RemindAt        string
 	Query           string
 	MonthDay        string
@@ -48,14 +50,37 @@ type Interpreter interface {
 	Interpret(ctx context.Context, text, quotedTask string, now time.Time, zone string, history []string, mentionCount int) (Action, error)
 }
 
+const DefaultTaskPriority = 4
+
+func validTaskPriority(priority int) bool { return priority >= 1 && priority <= 5 }
+
+func (s *Service) classifyTaskPriority(ctx context.Context, title string) int {
+	if classifier, ok := s.AI.(interface {
+		ClassifyTaskPriority(context.Context, string) (int, error)
+	}); ok {
+		priority, err := classifier.ClassifyTaskPriority(ctx, title)
+		if err != nil && ctx.Err() == nil {
+			s.Log.Warn("task priority classification unavailable", "error", err)
+		}
+		if err == nil && validTaskPriority(priority) {
+			return priority
+		}
+	}
+	return DefaultTaskPriority
+}
+
 func MentionLabel(index int) string { return fmt.Sprintf("[member %d]", index+1) }
 
 var (
 	ErrNoAction            = errors.New("no task action")
 	ErrUnclear             = errors.New("unclear task request")
 	ErrTextProviderMissing = errors.New("text provider is not configured")
+	errInvalidTaskPriority = errors.New("Choose a priority from P1 to P5.")
 	taskIDs                = regexp.MustCompile(`(?i)(?:#|\b(?:task|done|complete|remind|reminder|cancel)\s+)([1-9][0-9]*)\b`)
 	reassignment           = regexp.MustCompile(`(?i)^(?:please\s+)?(reassign|assign|change|move)\s+(?:the\s+)?(?:task\s+)?#?([1-9][0-9]*)(?:\s+(.*))?$`)
+	priorityChange         = regexp.MustCompile(`(?i)^(?:please )?(?:change|set) (?:the )?task #?([0-9]+) (?:priority )?to p([0-9]+)$`)
+	priorityTaskRequest    = regexp.MustCompile(`(?i)^((?:please\s+)?(?:add|create)\s+)(?:an?\s+)?p([0-9]+)\s+task(\s|:|$)`)
+	priorityCode           = regexp.MustCompile(`(?i)^p([0-9]+)$`)
 	memberTarget           = regexp.MustCompile(`^\[member ([1-9][0-9]*)\]`)
 	memberSeparator        = regexp.MustCompile(`^(?:\s*,\s*(?:and\s+)?|\s+and\s+)`)
 	missingTaskOwner       = regexp.MustCompile(`(?i)^(?:please\s+)?assign\s+(?:(?:a|the)\s+)?task\s+to\s+(?:remove|kick|notify|inform|call|message)\s+\[member [1-9][0-9]*\]$`)
@@ -74,6 +99,40 @@ func UsesQuotedTask(text string) bool {
 }
 
 const ReassignPrompt = "Who should take that task? Tag them here, or say “everyone.”"
+
+func parsePriorityChange(text string) (Action, string) {
+	parts := priorityChange.FindStringSubmatch(strings.Trim(strings.Join(strings.Fields(text), " "), " .!?"))
+	if parts == nil {
+		return Action{}, ""
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || id <= 0 {
+		return Action{}, "Which task number should I update?"
+	}
+	priority, err := parseTaskPriority(parts[2])
+	if err != nil {
+		return Action{}, err.Error()
+	}
+	return Action{Kind: ChangePriority, TaskID: id, Priority: priority}, ""
+}
+
+func parseTaskPriority(digits string) (int, error) {
+	priority, err := strconv.Atoi(digits)
+	if err != nil || !validTaskPriority(priority) {
+		return 0, errInvalidTaskPriority
+	}
+	return priority, nil
+}
+
+func parsePriorityTaskRequest(text string) (string, int, error) {
+	trimmed := strings.TrimSpace(text)
+	parts := priorityTaskRequest.FindStringSubmatch(trimmed)
+	if parts == nil {
+		return text, 0, nil
+	}
+	priority, err := parseTaskPriority(parts[2])
+	return parts[1] + "a task" + parts[3] + trimmed[len(parts[0]):], priority, err
+}
 
 func parseReassignment(text string, mentionCount int) (Action, string) {
 	text = strings.ToLower(strings.Join(strings.Fields(text), " "))
@@ -148,10 +207,27 @@ func parseCommand(text string) (Action, error) {
 	command = strings.ToLower(command)
 	switch command {
 	case "add":
-		if separated {
-			return Action{Kind: CreateReminder, Title: first, RemindAt: second}, nil
+		a := Action{Kind: Create, Title: first}
+		if !separated {
+			return a, nil
 		}
-		return Action{Kind: Create, Title: first}, nil
+		when, level, hasTime := strings.Cut(second, "|")
+		if !hasTime {
+			level = second
+		}
+		if parts := priorityCode.FindStringSubmatch(strings.TrimSpace(level)); parts != nil {
+			priority, err := parseTaskPriority(parts[1])
+			if err != nil {
+				return Action{}, err
+			}
+			a.Priority = priority
+			if !hasTime {
+				return a, nil
+			}
+			second = strings.TrimSpace(when)
+		}
+		a.Kind, a.RemindAt = CreateReminder, second
+		return a, nil
 	case "once":
 		if separated {
 			return Action{Kind: OneTimeReminder, Title: second, RemindAt: first}, nil
@@ -208,8 +284,11 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 		if len(a.Title) > 240 || a.TaskID != 0 {
 			return a, 0, ErrUnclear
 		}
-	case Reschedule, Reassign, Complete, CancelReminder:
+	case Reschedule, Reassign, ChangePriority, Complete, CancelReminder:
 		if a.TaskID <= 0 || a.Title != "" {
+			return a, 0, ErrUnclear
+		}
+		if a.Kind == ChangePriority && !validTaskPriority(a.Priority) {
 			return a, 0, ErrUnclear
 		}
 	case List, Memory, RemindersList:

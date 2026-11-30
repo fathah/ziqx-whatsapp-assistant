@@ -59,12 +59,14 @@ func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) 
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
 				!strings.Contains(req.Questions["member_1"].Instructions, "[member 1]") ||
-				!strings.Contains(req.Questions["member_2"].Instructions, "[member 2]") {
+				!strings.Contains(req.Questions["member_2"].Instructions, "[member 2]") ||
+				len(req.Questions["priority"].Criteria) != 5 {
 				t.Errorf("missing individualized member questions: %v", err)
 			}
 			fmt.Fprint(w, `{"answers":{
 				"intent":{"type":"choice","choice":"one_time_reminder","confidence":1,"probabilities":{"one_time_reminder":1}},
 				"record":{"type":"choice","choice":"reminder","probabilities":{"reminder":0.6}},
+				"priority":{"type":"choice","choice":"3","probabilities":{"3":0.85}},
 				"member_1":{"type":"choice","choice":"assignee","probabilities":{"assignee":0.96,"recipient":0.02}},
 				"member_2":{"type":"choice","choice":"context","probabilities":{"context":1}}
 			}}`)
@@ -82,8 +84,25 @@ func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) 
 	client := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
 	action, err := client.Interpret(t.Context(), message, "", time.Now(), "UTC", nil, 2)
 	if err != nil || action.Kind != group.CreateReminder || !slices.Equal(action.Recipients, []int{0}) ||
-		action.Query != "" || action.RemindAt != "2026-11-28 16:00" {
+		action.Query != "" || action.RemindAt != "2026-11-28 16:00" || action.Priority != 3 {
 		t.Fatalf("unexpected action: %+v %v", action, err)
+	}
+}
+
+func TestClassifyTaskPriorityForCommandTitle(t *testing.T) {
+	const title = "Restore the production checkout outage"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req choiceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.State["message"] != title ||
+			len(req.Questions) != 1 || len(req.Questions["priority"].Criteria) != 5 {
+			t.Errorf("unexpected priority request: %+v (%v)", req, err)
+		}
+		fmt.Fprint(w, `{"answers":{"priority":{"type":"choice","choice":"1","probabilities":{"1":0.98}}}}`)
+	}))
+	defer server.Close()
+	c := Client{HTTP: server.Client(), JevURL: server.URL}
+	if priority, err := c.ClassifyTaskPriority(t.Context(), title); err != nil || priority != 1 {
+		t.Fatalf("classified as P%d (%v)", priority, err)
 	}
 }
 
@@ -149,7 +168,7 @@ func TestJevSelfReminderBecomesTrackedTask(t *testing.T) {
 						Questions map[string]choiceQuestion `json:"questions"`
 					}
 					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.State["message"] != tc.message ||
-						req.Questions["intent"].Criteria[selfReminder] == "" || len(req.State) != 1 {
+						req.Questions["intent"].Criteria[selfReminder] == "" || req.State["quoted_task"] != tc.quoted {
 						t.Errorf("unexpected Jev request: %+v, %v", req, err)
 					}
 					fmt.Fprintf(w, `{"answers":{"intent":{"type":"choice","choice":%q,"confidence":0.95,"probabilities":{%q:0.98}}}}`, tc.intent, tc.intent)

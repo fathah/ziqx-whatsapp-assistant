@@ -23,16 +23,19 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	s.sends.Lock()
 	defer s.sends.Unlock()
 	var channel, title, messageID, day, clock, zone, assigned string
-	var payment bool
+	var payment, wasSent bool
 	var id int64
 	var taskID sql.NullInt64
-	var attempts int
+	var attempts, priority int
 	now := time.Now().Unix()
-	err := s.DB.QueryRowContext(ctx, `SELECT channel, id, task_id, title, message_id, attempts, annual_day, annual_time, timezone, assignees, payment
-		FROM reminders WHERE cancelled_at IS NULL AND retry_at<=?
+	err := s.DB.QueryRowContext(ctx, `SELECT r.channel, r.id, r.task_id, r.title, r.message_id, r.attempts,
+		r.annual_day, r.annual_time, r.timezone, r.assignees, r.payment, r.sent_at IS NOT NULL, COALESCE(t.priority,0)
+		FROM reminders r LEFT JOIN tasks t ON t.channel=r.channel AND t.id=r.task_id
+		WHERE r.cancelled_at IS NULL AND r.retry_at<=? AND t.completed_at IS NULL
 		AND (SELECT value FROM settings WHERE name='paused')=0
-		AND channel IN (SELECT jid FROM channels WHERE approved=1 AND present=1 AND personal=0)
-		ORDER BY retry_at, channel, id LIMIT 1`, now).Scan(&channel, &id, &taskID, &title, &messageID, &attempts, &day, &clock, &zone, &assigned, &payment)
+		AND r.channel IN (SELECT jid FROM channels WHERE approved=1 AND present=1 AND personal=0)
+		ORDER BY r.retry_at, r.channel, r.id LIMIT 1`, now).
+		Scan(&channel, &id, &taskID, &title, &messageID, &attempts, &day, &clock, &zone, &assigned, &payment, &wasSent, &priority)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -60,6 +63,8 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	}
 	var text string
 	switch {
+	case len(mentions) == 0 && taskID.Valid && wasSent:
+		text = fmt.Sprintf("Hey everyone, is this done yet? %s (%s)", title, label)
 	case len(mentions) == 0:
 		text = fmt.Sprintf("Hey everyone, quick reminder about %s (%s).", title, label)
 	case payment:
@@ -83,16 +88,20 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	sentAt := time.Now()
+	if hours := followUpHours(priority); hours > 0 && sent {
+		next = sentAt.Add(time.Duration(hours) * time.Hour)
+	}
 	switch {
 	case !sent:
 		_, err = s.DB.ExecContext(ctx, `UPDATE reminders SET attempts=attempts+1, retry_at=? WHERE channel=? AND id=?`,
 			nextAttempt(attempts), channel, id)
-	case day != "":
+	case !next.IsZero():
 		_, err = s.DB.ExecContext(ctx, `UPDATE reminders SET sent_at=?, due_at=?, retry_at=?, message_id=?, attempts=0 WHERE channel=? AND id=?`,
-			time.Now().Unix(), next.Unix(), next.Unix(), s.Sender.NewMessageID(), channel, id)
+			sentAt.Unix(), next.Unix(), next.Unix(), s.Sender.NewMessageID(), channel, id)
 	default:
 		_, err = s.DB.ExecContext(ctx, `UPDATE reminders SET sent_at=?, retry_at=NULL WHERE channel=? AND id=?`,
-			time.Now().Unix(), channel, id)
+			sentAt.Unix(), channel, id)
 	}
 	return true, err
 }

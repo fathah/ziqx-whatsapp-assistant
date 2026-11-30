@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"ziqx/whatsapp-assistant/internal/sqlite"
 )
 
 type sentMessage struct {
@@ -149,7 +147,7 @@ func (f *fakeAI) Interpret(_ context.Context, text, _ string, _ time.Time, _ str
 
 func testService(t *testing.T) (*Service, *fakeSender, *fakeAI) {
 	t.Helper()
-	db, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "assistant.db"), Schema)
+	db, err := OpenDatabase(t.Context(), filepath.Join(t.TempDir(), "assistant.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,6 +226,7 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 	messages := []Message{
 		{Channel: chat, Sender: "111@lid", ID: "first", Body: "/task annual 11-20 | abc.com renewal", Time: time.Now()},
 		{Channel: chat, Sender: "111@lid", ID: "second", Body: "BSNL WiFi is due, [member 1]", Time: time.Now(), Mentions: []string{assignee, "777@lid"}},
+		{Channel: chat, Sender: "111@lid", ID: "third", Body: "/task once " + time.Now().UTC().Add(time.Hour).Format("2006-01-02 15:04") + " | Team meeting", Time: time.Now()},
 	}
 	for _, m := range messages {
 		if err := s.Enqueue(ctx, m); err != nil {
@@ -237,7 +236,7 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for range 2 {
+	for range messages {
 		if more, err := s.process(ctx); err != nil || !more {
 			t.Fatalf("process: %v %v", more, err)
 		}
@@ -251,16 +250,21 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 	if err := s.Reminders(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(send.sent) != 2 || !strings.Contains(send.sent[0].text, "Hey everyone") || len(send.sent[0].mentions) != 0 ||
+	if len(send.sent) != 3 || !strings.Contains(send.sent[0].text, "Hey everyone") || len(send.sent[0].mentions) != 0 ||
 		send.sent[1].chat != chat || !strings.Contains(send.sent[1].text, "did you pay") ||
-		len(send.sent[1].mentions) != 1 || send.sent[1].mentions[0] != assignee {
+		len(send.sent[1].mentions) != 1 || send.sent[1].mentions[0] != assignee || !strings.Contains(send.sent[2].text, "Team meeting") {
 		t.Fatalf("unexpected deliveries: %+v", send.sent)
 	}
 	remaining, err := s.ReminderList(ctx)
-	if err != nil || len(remaining) != 1 {
+	if err != nil || len(remaining) != 2 {
 		t.Fatalf("upcoming reminders: %+v, %v", remaining, err)
 	}
-	next := time.Unix(remaining[0].DueAt, 0).UTC()
+	var next time.Time
+	for _, reminder := range remaining {
+		if reminder.AnnualDay != "" {
+			next = time.Unix(reminder.DueAt, 0).UTC()
+		}
+	}
 	if next.Format("01-02 15:04") != "11-20 09:00" || !next.After(time.Now()) {
 		t.Fatalf("next yearly occurrence %v", next)
 	}

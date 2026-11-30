@@ -90,7 +90,7 @@
       <div class="table-wrap"><table>
         <thead><tr><th scope="col">Reminder</th><th scope="col">Group</th><th scope="col">Scheduled for</th><th scope="col">Repeats</th></tr></thead>
         <tbody>{{range .Reminders}}
-          <tr><td><strong>{{.Title}}</strong><br><span class="secondary">{{if .TaskID.Valid}}Task #{{.TaskID.Int64}}{{else}}Reminder #{{.ID}}{{end}}</span></td><td>{{index $.Names .Channel}}</td><td>{{date .DueAt $.Location}}</td><td>{{if .AnnualDay}}Yearly{{else}}Once{{end}}</td></tr>
+          <tr><td><strong>{{.Title}}</strong><br><span class="secondary">{{if .TaskID.Valid}}Task #{{.TaskID.Int64}}{{else}}Reminder #{{.ID}}{{end}}</span></td><td>{{index $.Names .Channel}}</td><td>{{date .DueAt $.Location}}</td><td>{{if .AnnualDay}}Yearly{{else if .FollowUpHours}}Every {{.FollowUpHours}}h{{else}}Once{{end}}</td></tr>
         {{end}}</tbody>
       </table></div>
       {{else}}<p class="muted">Nothing is scheduled yet.</p>{{end}}
@@ -101,7 +101,7 @@
       <div class="table-wrap"><table>
         <thead><tr><th scope="col">Task</th><th scope="col">Group</th><th scope="col">Reminder</th></tr></thead>
         <tbody>{{range .Tasks}}
-          <tr><td><strong>{{.Title}}</strong><br><span class="secondary">#{{.ID}}</span></td><td>{{index $.Names .Channel}}</td><td>{{if .SentAt.Valid}}Sent{{else if .RemindAt.Valid}}{{date .RemindAt.Int64 $.Location}}{{else}}—{{end}}</td></tr>
+          <tr><td><strong>{{.Title}}</strong><br><span class="secondary">#{{.ID}} · Priority {{.Priority}}</span></td><td>{{index $.Names .Channel}}</td><td>{{if .RemindAt.Valid}}{{date .RemindAt.Int64 $.Location}}{{else if .SentAt.Valid}}Sent{{else}}—{{end}}</td></tr>
         {{end}}</tbody>
       </table></div>
       {{else}}<p class="muted">No open tasks.</p>{{end}}

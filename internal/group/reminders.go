@@ -13,6 +13,22 @@ type Reminder struct {
 	TaskID                                sql.NullInt64
 	Assignees                             string
 	Payment                               bool
+	FollowUpHours                         int
+}
+
+func followUpHours(priority int) int {
+	switch priority {
+	case 1:
+		return 1
+	case 2:
+		return 6
+	case 3:
+		return 12
+	case 4, 5:
+		return 24
+	default:
+		return 0
+	}
 }
 
 func (s *Service) putReminder(ctx context.Context, tx *sql.Tx, channel string, item Reminder) (int64, error) {
@@ -32,8 +48,9 @@ func (s *Service) putReminder(ctx context.Context, tx *sql.Tx, channel string, i
 }
 
 func (s *Service) ReminderList(ctx context.Context) ([]Reminder, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT channel, id, task_id, title, due_at, annual_day, annual_time
-		FROM reminders WHERE cancelled_at IS NULL AND retry_at IS NOT NULL ORDER BY due_at LIMIT 100`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT r.channel, r.id, r.task_id, r.title, r.due_at, r.annual_day, r.annual_time, COALESCE(t.priority,0)
+		FROM reminders r LEFT JOIN tasks t ON t.channel=r.channel AND t.id=r.task_id
+		WHERE r.cancelled_at IS NULL AND r.retry_at IS NOT NULL ORDER BY r.due_at LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -41,10 +58,12 @@ func (s *Service) ReminderList(ctx context.Context) ([]Reminder, error) {
 	var out []Reminder
 	for rows.Next() {
 		var reminder Reminder
+		var priority int
 		if err := rows.Scan(&reminder.Channel, &reminder.ID, &reminder.TaskID, &reminder.Title,
-			&reminder.DueAt, &reminder.AnnualDay, &reminder.AnnualTime); err != nil {
+			&reminder.DueAt, &reminder.AnnualDay, &reminder.AnnualTime, &priority); err != nil {
 			return nil, err
 		}
+		reminder.FollowUpHours = followUpHours(priority)
 		out = append(out, reminder)
 	}
 	return out, rows.Err()

@@ -30,7 +30,7 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer adminDB.Close()
-	groupDB, err := sqlite.Open(t.Context(), filepath.Join(dir, "assistant.db"), group.Schema)
+	groupDB, err := group.OpenDatabase(t.Context(), filepath.Join(dir, "assistant.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
