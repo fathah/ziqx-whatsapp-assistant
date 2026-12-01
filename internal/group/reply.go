@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -34,6 +35,10 @@ type ScheduleResolution struct {
 	RemindAt, MissingSchedule string
 }
 
+type scheduleResolver interface {
+	ResolveSchedule(context.Context, Kind, string, ReplyContext, time.Time, string) (ScheduleResolution, error)
+}
+
 type scheduleDraft struct {
 	Action     Action
 	Assignees  []string
@@ -45,9 +50,7 @@ func (s *Service) resumeSchedule(ctx context.Context, draftJSON, body string, qu
 	if draftJSON == "" {
 		return nil, "I’ve already handled that scheduling question.", nil
 	}
-	resolver, ok := s.AI.(interface {
-		ResolveSchedule(context.Context, Kind, string, ReplyContext, time.Time, string) (ScheduleResolution, error)
-	})
+	resolver, ok := s.AI.(scheduleResolver)
 	if !ok {
 		return nil, "I need my text provider connected to finish scheduling that.", nil
 	}
@@ -71,6 +74,41 @@ func (s *Service) resumeSchedule(ctx context.Context, draftJSON, body string, qu
 	}
 	draft.Action.RemindAt, draft.Action.MissingSchedule = resolution.RemindAt, resolution.MissingSchedule
 	return &draft, "", nil
+}
+
+func (s *Service) assignQuotedTasks(ctx context.Context, quote, schedule string, now time.Time) (Action, string) {
+	if strings.TrimSpace(quote) == "" {
+		return Action{}, "Reply to the message with the tasks you want me to assign."
+	}
+	if len(quote) > maxRequestBytes {
+		return Action{}, "That message is too long to use as tasks. Reply to a shorter list."
+	}
+	titles := quotedTaskTitles(quote)
+	action := Action{Kind: Create, AssignToSender: true}
+	if len(titles) == 1 {
+		action.Title = titles[0]
+	} else {
+		action.Titles = titles
+	}
+	if schedule == "" {
+		return action, ""
+	}
+	resolver, ok := s.AI.(scheduleResolver)
+	if !ok {
+		return Action{}, "I need my text provider connected to help with that."
+	}
+	resolution, err := resolver.ResolveSchedule(ctx, CreateReminder, schedule, ReplyContext{}, now.In(s.Location), s.Location.String())
+	if errors.Is(err, ErrTextProviderMissing) {
+		return Action{}, "I need my text provider connected to help with that."
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			s.Log.Warn("quoted assignment schedule unavailable", "error", err)
+		}
+		return Action{}, "My AI hit a snag. Try again in a bit?"
+	}
+	action.Kind, action.RemindAt, action.MissingSchedule = CreateReminder, resolution.RemindAt, resolution.MissingSchedule
+	return action, ""
 }
 
 func resolveBotReply(ctx context.Context, tx *sql.Tx, m Message) (ReplyContext, error) {

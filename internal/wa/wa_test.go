@@ -69,6 +69,28 @@ func TestSelfReminderQuoteStaysInItsGroup(t *testing.T) {
 	}
 }
 
+func TestQuotedAssignmentWithNativeBotMention(t *testing.T) {
+	const list = "• Import price 500 shows as .50\n• Tag POS orders separately\n• Cashfree payment"
+	bot := types.NewJID("111", types.HiddenUserServer)
+	chat := types.NewJID("123", types.GroupServer)
+	sender := types.NewJID("222", types.HiddenUserServer)
+	adapter := New("", "@ziqxy", nil)
+	quote := &waE2E.ContextInfo{StanzaID: proto.String("bugs"), Participant: proto.String(sender.String()),
+		MentionedJID: []string{bot.String()}, QuotedMessage: &waE2E.Message{Conversation: proto.String(list)}}
+	event := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsGroup: true}},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("@111 assign me these today 9am"), ContextInfo: quote,
+		}}}
+	message, ok := adapter.inbound(event, types.EmptyJID, bot)
+	if !ok || message.Body != "assign me these today 9am" || message.QuotedTask != list || len(message.Mentions) != 0 {
+		t.Fatalf("did not capture the quoted list: %+v (%v)", message, ok)
+	}
+	quote.RemoteJID = proto.String("999@g.us")
+	if message, ok := adapter.inbound(event, types.EmptyJID, bot); !ok || message.QuotedTask != "" {
+		t.Fatalf("cross-group quote got through: %+v (%v)", message, ok)
+	}
+}
+
 func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
 	bot := types.NewJID("919000000001", types.DefaultUserServer)
 	botLID := types.NewJID("111", types.HiddenUserServer)

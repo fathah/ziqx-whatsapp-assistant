@@ -33,6 +33,7 @@ const (
 type Action struct {
 	Kind            Kind
 	Title           string
+	Titles          []string `json:",omitempty"`
 	TaskID          int64
 	Priority        int
 	RemindAt        string
@@ -87,7 +88,14 @@ var (
 	missingTaskOwner       = regexp.MustCompile(`(?i)^(?:please\s+)?assign\s+(?:(?:a|the)\s+)?task\s+to\s+(?:remove|kick|notify|inform|call|message)\s+\[member [1-9][0-9]*\]$`)
 	selfReminderRequest    = regexp.MustCompile(`(?i)^(?:(?:hey|hi),? )?(?:(?:can|could|would) you )?(?:please )?remind me to\b`)
 	quotedTaskReference    = regexp.MustCompile(`(?i)^\s*(?:do|handle|finish|take care of)\s+(?:this|that|it)(?:[.!?,;:]*$|[,]?\s+(?:today|tonight|tomorrow|next|at|by|on|after|in|this|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)`)
+	quotedSelfAssignment   = regexp.MustCompile(assignmentPrefix + `(?:me ` + taskReference + `|` + taskReference + ` to me)` +
+		`(?:,? ((?:today|tonight|tomorrow|next|at|by|on|after|in|this|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.*|[0-9].*))?$`)
+	taggedTaskAssignment = regexp.MustCompile(assignmentPrefix + `(\[member [1-9][0-9]*\].*?) to (.+)$`)
+	quotedTaskBullet     = regexp.MustCompile(`^(?:[•●◦▪*–-]|[0-9]+[.)])\s+(.+)$`)
 )
+
+const assignmentPrefix = `(?i)^(?:(?:can|could|would) you )?(?:please )?assign `
+const taskReference = `(?:these|those|this|that|them|it)(?: (?:tasks?|bugs?|items?))?`
 
 func SelfReminderRequest(text string) bool {
 	return selfReminderRequest.MatchString(strings.Join(strings.Fields(text), " "))
@@ -96,7 +104,36 @@ func SelfReminderRequest(text string) bool {
 func UsesQuotedTask(text string) bool {
 	text = strings.Join(strings.Fields(text), " ")
 	request := selfReminderRequest.FindStringIndex(text)
-	return request != nil && quotedTaskReference.MatchString(text[request[1]:])
+	return request != nil && quotedTaskReference.MatchString(text[request[1]:]) || quotedAssignment(text) != nil
+}
+
+func quotedAssignment(text string) []string {
+	return quotedSelfAssignment.FindStringSubmatch(strings.Trim(strings.Join(strings.Fields(text), " "), " .!?"))
+}
+
+func TaggedTaskAssignment(text string, mentionCount int) (string, []int) {
+	parts := taggedTaskAssignment.FindStringSubmatch(strings.Join(strings.Fields(text), " "))
+	if parts == nil {
+		return "", nil
+	}
+	recipients, valid := taggedRecipients(strings.ToLower(parts[1]), mentionCount)
+	if !valid {
+		return "", nil
+	}
+	return parts[2], recipients
+}
+
+func quotedTaskTitles(quote string) []string {
+	var titles []string
+	for line := range strings.SplitSeq(quote, "\n") {
+		if bullet := quotedTaskBullet.FindStringSubmatch(strings.TrimSpace(line)); bullet != nil {
+			titles = append(titles, strings.Join(strings.Fields(bullet[1]), " "))
+		}
+	}
+	if len(titles) == 0 {
+		titles = append(titles, strings.Join(strings.Fields(quote), " "))
+	}
+	return titles
 }
 
 const ReassignPrompt = "Who should take that task? Tag them here, or say “everyone.”"
@@ -292,9 +329,19 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 	if a.AssignToSender && a.Kind != CreateReminder {
 		return a, 0, ErrUnclear
 	}
+	if len(a.Titles) > 0 {
+		if !a.AssignToSender || a.Title != "" || len(a.Titles) < 2 {
+			return a, 0, ErrUnclear
+		}
+		for _, title := range a.Titles {
+			if title == "" || len(title) > 240 {
+				return a, 0, ErrUnclear
+			}
+		}
+	}
 	switch a.Kind {
 	case Create, CreateReminder, AnnualReminder, OneTimeReminder:
-		if a.Title == "" {
+		if a.Title == "" && len(a.Titles) == 0 {
 			return a, 0, errors.New("What should I put down for that?")
 		}
 		if len(a.Title) > 240 || a.TaskID != 0 {

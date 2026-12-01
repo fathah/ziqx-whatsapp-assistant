@@ -180,6 +180,65 @@ func TestSelfReminderTagsSenderAndSupportsCompletion(t *testing.T) {
 	}
 }
 
+func TestAssignQuotedBugListCreatesSeparateTasks(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat, sender = "123@g.us", "222@lid"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	titles := []string{"when importing products, price 500 shows as .50", "POS Orders must be identified separately with the tags", "Cashfree payment"}
+	stamp := time.Now().UTC()
+	tomorrow := stamp.AddDate(0, 0, 1)
+	due := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 9, 0, 0, 0, time.UTC)
+	s.AI = scheduleTestAI{
+		Interpreter: interpreterFunc(func(context.Context, string, ReplyContext, time.Time, string, []string, int) (Action, error) {
+			t.Fatal("explicit assignment went through intent classification")
+			return Action{}, nil
+		}),
+		resolve: func(kind Kind, text string, quote ReplyContext) ScheduleResolution {
+			if kind != CreateReminder || text != "tomorrow 9am" || quote != (ReplyContext{}) {
+				t.Fatalf("unexpected schedule input: %s %q %+v", kind, text, quote)
+			}
+			return ScheduleResolution{RemindAt: due.Format("2006-01-02 15:04")}
+		},
+	}
+	request := Message{Channel: chat, Sender: sender, ID: "request", Body: "assign me these tomorrow 9am",
+		QuotedTask: "• " + strings.Join(titles, "\n• "), Time: stamp}
+	for range 2 {
+		if err := s.Enqueue(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if more, err := s.process(ctx); !more || err != nil {
+		t.Fatalf("could not process assignment: %v (%v)", more, err)
+	}
+	if more, err := s.process(ctx); more || err != nil {
+		t.Fatalf("duplicate assignment was processed: %v (%v)", more, err)
+	}
+	if delivered, err := s.sendReply(ctx); !delivered || err != nil {
+		t.Fatalf("could not send confirmation: %v (%v)", delivered, err)
+	}
+	if len(send.sent) != 1 || !strings.Contains(send.sent[0].text, "Assigned 3 tasks to you") || !strings.Contains(send.sent[0].text, "09:00 UTC") {
+		t.Fatalf("unexpected confirmation: %+v", send.sent)
+	}
+	tasks, err := s.TaskList(ctx)
+	if err != nil || len(tasks) != len(titles) {
+		t.Fatalf("unexpected saved tasks: %+v (%v)", tasks, err)
+	}
+	assigned := encodeMentions([]string{sender})
+	for i, title := range titles {
+		task := tasks[len(tasks)-1-i]
+		if task.Title != title || task.RemindAt.Int64 != due.Unix() || !strings.Contains(send.sent[0].text, title) {
+			t.Fatalf("unexpected task %d: %+v", i, task)
+		}
+		var taskOwners, reminderOwners string
+		if err := s.DB.QueryRowContext(ctx, `SELECT t.assignees, r.assignees FROM tasks t JOIN reminders r
+			ON r.channel=t.channel AND r.task_id=t.id WHERE t.channel=? AND t.id=?`, chat, task.ID).
+			Scan(&taskOwners, &reminderOwners); err != nil || taskOwners != assigned || reminderOwners != assigned {
+			t.Fatalf("wrong owners for task %d: %q, %q (%v)", task.ID, taskOwners, reminderOwners, err)
+		}
+	}
+}
+
 func TestQuestionWithoutAIKeepsTaskHelpExplicit(t *testing.T) {
 	s := &Service{WakeWord: "@ziqxy", Location: time.UTC}
 	if action, reply := s.interpret(t.Context(), "What is the distance between Jupiter and Earth?", ReplyContext{}, time.Now(), nil, 0); action.Kind != "" ||

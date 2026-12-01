@@ -279,3 +279,36 @@ func TestJevSelfReminderBecomesTrackedTask(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitTaggedAssignmentUsesJevPriorityEvenWhenIntentIsUncertain(t *testing.T) {
+	const title = "Attend website competition as judge at DBI"
+	const work = "attend website competition as judge at dbi at 10:00 am today"
+	const remindAt = "2026-12-01 10:00"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jev" {
+			var req choiceRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Questions["priority"].Type != "choice" {
+				t.Errorf("Jev was not asked to choose a priority: %+v (%v)", req, err)
+			}
+			fmt.Fprint(w, `{"answers":{"intent":{"type":"choice","choice":"other","confidence":0.40,"probabilities":{"other":0.59}},"priority":{"type":"choice","choice":"2"}}}`)
+			return
+		}
+		var req struct{ Messages []chatMessage }
+		var input map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 ||
+			json.Unmarshal([]byte(req.Messages[1].Content), &input) != nil || input["intent"] != "create_reminder" ||
+			input["message"] != work || input["direct_assignment"] != "true" {
+			t.Errorf("expected task extraction, got %+v (%v)", input, err)
+		}
+		content, _ := json.Marshal(fields{Title: title, RemindAt: remindAt})
+		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+	}))
+	defer server.Close()
+	c := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
+	now := time.Date(2026, 12, 1, 9, 28, 0, 0, time.FixedZone("IST", 19800))
+	action, err := c.Interpret(t.Context(), "assign [member 1] to "+work, group.ReplyContext{}, now, "Asia/Kolkata", nil, 1)
+	if err != nil || action.Kind != group.CreateReminder || action.Title != title || action.RemindAt != remindAt ||
+		action.Priority != 2 || !slices.Equal(action.Recipients, []int{0}) || action.Reply != "" {
+		t.Fatalf("did not create an assigned task with Jev priority: %+v (%v)", action, err)
+	}
+}
