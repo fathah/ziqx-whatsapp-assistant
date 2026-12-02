@@ -63,6 +63,11 @@ func TestPreferredNameCommandWorksInDirectChat(t *testing.T) {
 	if _, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID); ok {
 		t.Fatal("a group message that did not address the bot was accepted")
 	}
+	event.Message.Conversation = proto.String("@ziqxy update my as Fathah")
+	if message, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID); !ok ||
+		message.Body != "update my as Fathah" || !group.IsNameRequest(message.Body) {
+		t.Fatalf("group name update was not recognized: %+v (%v)", message, ok)
+	}
 }
 
 func TestSelfReminderQuoteStaysInItsGroup(t *testing.T) {

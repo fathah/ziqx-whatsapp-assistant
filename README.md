@@ -26,13 +26,14 @@ Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp men
 - If Ziqxy asks for a missing reminder detail, use WhatsApp **Reply** on its question and supply that detail, for example `11am`. The original requester can finish scheduling this way with the task, priority, and assignee already supplied.
 - Tasks and reminders are for everyone in the group by default. Jev uses native WhatsApp mentions to distinguish assignees and reminder recipients from people mentioned in context.
 - `BSNL WiFi is due, @Althaf @ziqxy` assigns the task to Althaf when his tag is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the group and asks if they paid it.
-- `@ziqxy change task #1 to @Althaf` reassigns the task and updates its pending reminder. Use a native WhatsApp tag or say `to everyone`.
+- `@ziqxy change task #1 to @Althaf` reassigns the task and updates its pending reminder. Use a native WhatsApp tag, `to me`, or `to everyone`.
+- `@ziqxy assign to me to deploy the website at 12pm` creates a task for you with a noon reminder.
 - `@ziqxy remind me to send the invoice tomorrow at 9 AM` creates a task assigned to you and tags you in the group at that time. To say `remind me to do this`, send the request as a WhatsApp reply to the message describing the task in that group.
 - Task reminders tell the assignee how to reply `done` or react ✅ when the task is finished. Both shortcuts stop pending reminders and work without AI. The assignee can also reply `done` to a linked task confirmation or use `@ziqxy /task done ID`.
 - `@ziqxy remind us about abc.com renewal every year on November 20th` schedules a yearly reminder. Calendar dates without a stated time for annual reminders use 9:00 AM. Yearly reminders keep their original timezone. A missed reminder is sent after reconnecting, and multiple missed yearly occurrences produce one catch-up.
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
-- `@ziqxy call me as Fathah` saves your preferred name. Repeat it with a new name to replace it. In a direct chat you can omit the wake word. Ask `@ziqxy what's my name?` to check. Ziqxy uses saved names in task confirmations and reminders.
+- `@ziqxy call me as Fathah` saves your preferred name. Say `@ziqxy update my name to Boss` to change it. In a direct chat you can omit the wake word. Ask `@ziqxy what's my name?` to check. Ziqxy uses saved names in task confirmations and reminders.
 
 Say `@ziqxy add a P1 task to pay the bill tomorrow at 9am` to set the priority when creating a task. You can specify P1 through P5. When you leave out the priority, Jev assigns one based on the task's importance and urgency. The first reminder goes out at the scheduled time. Follow-ups repeat while the task is open, with the interval measured from the last successful send.
 

@@ -58,7 +58,7 @@ type MeetingCalendar interface {
 }
 
 var (
-	createMeeting = regexp.MustCompile(`(?is)^(?:(?:please|can you|could you)\s+)?(?:schedule|book|set up)\s+(?:(?:a|the)\s+)?(?:google meet(?: meeting)?|meeting)(?:\s+(.*))?$`)
+	createMeeting = regexp.MustCompile(`(?is)^(?:(?:please|can you|could you)\s+)?(?:schedule|scehdule|book|set up)\s+(?:(?:a|the)\s+)?(?:google meet(?: meeting)?|meeting)(?:\s+(.*))?$`)
 	moveMeeting   = regexp.MustCompile(`(?is)^(?:please\s+)?(?:reschedule|move|change the time)(?:\s+(?:it|this|(?:the )?meeting))?(?:\s+(.*))?$`)
 	holdMeeting   = regexp.MustCompile(`(?i)^(?:please )?(?:(?:hold|pause)(?: (?:it|this|(?:the )?meeting))?|put (?:it|this|(?:the )?meeting) on hold)(?: for now)?$`)
 )

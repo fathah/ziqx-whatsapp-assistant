@@ -91,6 +91,7 @@ var (
 	quotedSelfAssignment   = regexp.MustCompile(assignmentPrefix + `(?:me ` + taskReference + `|` + taskReference + ` to me)` +
 		`(?:,? ((?:today|tonight|tomorrow|next|at|by|on|after|in|this|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.*|[0-9].*))?$`)
 	taggedTaskAssignment = regexp.MustCompile(assignmentPrefix + `(\[member [1-9][0-9]*\].*?) to (.+)$`)
+	selfTaskAssignment   = regexp.MustCompile(assignmentPrefix + `(?:(?:to )?me|(?:a |the )?task to me) to (.+)$`)
 	quotedTaskBullet     = regexp.MustCompile(`^(?:[•●◦▪*–-]|[0-9]+[.)])\s+(.+)$`)
 )
 
@@ -121,6 +122,13 @@ func TaggedTaskAssignment(text string, mentionCount int) (string, []int) {
 		return "", nil
 	}
 	return parts[2], recipients
+}
+
+func SelfTaskAssignment(text string) string {
+	if parts := selfTaskAssignment.FindStringSubmatch(strings.Join(strings.Fields(text), " ")); parts != nil {
+		return parts[1]
+	}
+	return ""
 }
 
 func quotedTaskTitles(quote string) []string {
@@ -201,6 +209,9 @@ func parseReassignment(text string, mentionCount int) (Action, string) {
 	}
 	if target == "everyone" || target == "the whole group" {
 		return Action{Kind: Reassign, TaskID: id}, ""
+	}
+	if target == "me" {
+		return Action{Kind: Reassign, TaskID: id, AssignToSender: true}, ""
 	}
 	if recipients, valid := taggedRecipients(target, mentionCount); valid {
 		return Action{Kind: Reassign, TaskID: id, Recipients: recipients}, ""
@@ -326,7 +337,7 @@ func parseCommand(text string) (Action, error) {
 
 func (a Action) validate(now time.Time, local *time.Location) (Action, int64, error) {
 	a.Title = strings.Join(strings.Fields(a.Title), " ")
-	if a.AssignToSender && a.Kind != CreateReminder {
+	if a.AssignToSender && a.Kind != CreateReminder && a.Kind != Reassign {
 		return a, 0, ErrUnclear
 	}
 	if len(a.Titles) > 0 {

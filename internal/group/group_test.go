@@ -564,4 +564,20 @@ func TestReassignTaskWithNativeTagAndKeepReminder(t *testing.T) {
 	if err := s.DB.QueryRowContext(ctx, `SELECT assignees FROM tasks WHERE channel=? AND id=1`, other).Scan(&otherOwner); err != nil || otherOwner != "[]" {
 		t.Fatalf("other group's task owner was changed: %q (%v)", otherOwner, err)
 	}
+
+	const requester = "444@lid"
+	if err := s.Enqueue(ctx, Message{Channel: chat, Sender: requester, ID: "self", Body: "assign task #1 to me", Time: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if more, err := s.process(ctx); err != nil || !more {
+		t.Fatalf("process self-reassignment: %v (%v)", more, err)
+	}
+	if delivered, err := s.sendReply(ctx); err != nil || !delivered || !strings.Contains(send.sent[len(send.sent)-1].text, "task #1 is for you") {
+		t.Fatalf("self-reassignment reply: %+v (%v)", send.sent, err)
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT t.assignees, r.assignees, r.due_at FROM tasks t JOIN reminders r
+		ON r.channel=t.channel AND r.task_id=t.id WHERE t.channel=? AND t.id=1`, chat).Scan(&crewOwner, &reminderOwner, &reminderDue); err != nil ||
+		crewOwner != encodeMentions([]string{requester}) || reminderOwner != crewOwner || reminderDue != due.Unix() {
+		t.Fatalf("self-reassigned task owner %q, reminder owner %q, due %d (%v)", crewOwner, reminderOwner, reminderDue, err)
+	}
 }

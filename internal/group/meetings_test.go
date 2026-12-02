@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const fakeMeetLink = "https://meet.google.com/abc-defg-hij"
+
 type fakeCalendar struct {
 	scheduled []time.Time
 	eventIDs  []string
@@ -18,7 +20,7 @@ func (c *fakeCalendar) Schedule(_ context.Context, id string, start, end time.Ti
 	if end.Sub(start) != meetingDuration {
 		panic("unexpected meeting duration")
 	}
-	return "https://meet.google.com/abc-defg-hij", nil
+	return fakeMeetLink, nil
 }
 
 func (c *fakeCalendar) Unschedule(_ context.Context, id string) error {
@@ -57,10 +59,13 @@ func TestMeetingRepliesRescheduleAndHoldCalendarAndReminders(t *testing.T) {
 		}
 		return msg.id
 	}
-	enqueue(chat, "create", "schedule a meeting for tomorrow 1pm", "")
+	enqueue(chat, "create", "scehdule a meeting for tomorrow 1pm", "")
 	work(s.process)
 	work(s.syncMeeting)
 	confirmation := reply("Google Meet scheduled")
+	if !strings.Contains(sender.sent[len(sender.sent)-1].text, "Join: "+fakeMeetLink) {
+		t.Fatal("the group confirmation did not include the Meet link")
+	}
 	start := calendar.scheduled[0]
 	if start.Hour() != 13 || start.Day() != time.Now().UTC().AddDate(0, 0, 1).Day() {
 		t.Fatalf("wrong start: %s", start)
@@ -104,6 +109,22 @@ func TestMeetingRepliesRescheduleAndHoldCalendarAndReminders(t *testing.T) {
 	reply("Google Meet rescheduled")
 	if calendar.eventIDs[2] == calendar.eventIDs[0] || calendar.scheduled[2].Hour() != 15 {
 		t.Fatalf("resumed meeting did not use a new event: %+v", calendar)
+	}
+}
+
+func TestMeetingRequestWithTransposedSchedule(t *testing.T) {
+	request := requestedMeeting("scehdule a meeting at 12pm", ReplyContext{})
+	if request.action != "create" {
+		t.Fatalf("misspelled meeting request was not routed to Calendar: %+v", request)
+	}
+	received := time.Date(2026, 12, 2, 11, 3, 0, 0, time.FixedZone("IST", 5*60*60+30*60))
+	start, err := meetingTime(request.when, received, received)
+	want := time.Date(2026, 12, 2, 12, 0, 0, 0, received.Location())
+	if err != nil || !start.Equal(want) {
+		t.Fatalf("meeting start: %s, want %s (%v)", start, want, err)
+	}
+	if reminder := requestedMeeting("schedule a meeting reminder at 12pm", ReplyContext{}); reminder.action != "" {
+		t.Fatalf("an explicit reminder was routed to Calendar: %+v", reminder)
 	}
 }
 

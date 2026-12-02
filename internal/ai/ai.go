@@ -125,7 +125,12 @@ const clarifySelfTask = "What should I remind you to do? Name the task, or reply
 
 func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyContext, now time.Time, zone string, history []string, mentionCount int) (group.Action, error) {
 	work, recipients := group.TaggedTaskAssignment(text, mentionCount)
-	directAssignment := len(recipients) > 0
+	selfWork := group.SelfTaskAssignment(text)
+	assignToSender := selfWork != ""
+	if assignToSender {
+		work = selfWork
+	}
+	directAssignment := assignToSender || len(recipients) > 0
 	criteria := map[group.Kind]string{
 		group.Create:          "Add or assign work without a date or clock time. A notice like BSNL WiFi is due with a mentioned person counts as assigning a payment task.",
 		group.OneTimeReminder: "Schedule one future event, one-time reminder, or new task with a date or time. Includes short event notes and timed assignments like 'dentist Friday' or 'assign [member 1] to call our supplier tomorrow at 4 PM'. A clock time by itself can mean today. Use self_reminder for a request to remind the sender to do a task.",
@@ -188,7 +193,7 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	answer := answers["intent"]
 	prob := answer.Probabilities[answer.Choice]
 	if _, valid := criteria[answer.Choice]; directAssignment {
-		// The command and native tags already identify the action and assignees.
+		// The command already identifies the action and its assignee.
 		answer.Choice = group.CreateReminder
 	} else if !valid || answer.Type != "choice" ||
 		answer.Confidence == nil || *answer.Confidence < 0.45 || *answer.Confidence > 1 || prob < 0.75 || prob > 1 {
@@ -210,7 +215,7 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	}
 	topic := answers["topic"]
 	payment := topic.Type == "choice" && topic.Choice == "payment" && topic.Probabilities["payment"] >= 0.75
-	action := group.Action{Kind: answer.Choice, Payment: payment, Recipients: recipients}
+	action := group.Action{Kind: answer.Choice, Payment: payment, Recipients: recipients, AssignToSender: assignToSender}
 	if action.Kind == selfReminder || action.Kind == group.OneTimeReminder && group.SelfReminderRequest(text) {
 		action.Kind, action.AssignToSender = group.CreateReminder, true
 		if group.UsesQuotedTask(text) && reply.QuotedTask == "" && reply.BotMessage == "" && len(reply.Chain) == 0 {

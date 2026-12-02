@@ -37,7 +37,10 @@ INSERT OR IGNORE INTO settings (name, value) VALUES ('people_backfilled', 1);
 var (
 	ErrUnknownPerson = errors.New("Person was not found.")
 	ErrInvalidName   = errors.New("Enter a name of up to 64 characters on one line.")
-	setNamePattern   = regexp.MustCompile(`(?is)^(?:please[ \t]+)?call[ \t]+me[ \t]+as(?:[ \t]+(.*))?$`)
+	setNamePattern   = regexp.MustCompile(`(?is)^(?:please[ \t]+)?(?:` +
+		`call[ \t]+me[ \t]+as|` +
+		`(?:update|change|set)[ \t]+my[ \t]+(?:(?:preferred[ \t]+)?name[ \t]+(?:to|as)|as)` +
+		`)(?:[ \t]+(.*))?$`)
 )
 
 type Person struct {

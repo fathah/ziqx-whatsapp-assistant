@@ -32,7 +32,7 @@ func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
 		"I’ll call you Fathah")
 	request(Message{Channel: chat, Sender: author, ID: "first", Body: "/task add Send invoice", Mentions: []string{phone}},
 		"Task #2 assigned to Fathah")
-	request(Message{Channel: chat, Sender: phone, ID: "boss", Body: "CALL ME AS Boss"}, "I’ll call you Boss")
+	request(Message{Channel: chat, Sender: phone, ID: "boss", Body: "update my as Boss"}, "I’ll call you Boss")
 	request(Message{Channel: chat, Sender: lid, ID: "hello", Body: "hello"}, "Hey Boss")
 
 	people, err := s.People(ctx)
@@ -53,6 +53,25 @@ func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
 	reminder := sender.sent[len(sender.sent)-1]
 	if !strings.Contains(reminder.text, "Hey Fathah K") || len(reminder.mentions) != 1 || reminder.mentions[0] != lid {
 		t.Fatalf("name or native tag missing from reminder: %+v", reminder)
+	}
+}
+
+func TestPreferredNameWording(t *testing.T) {
+	for _, body := range []string{
+		"update my as Fathah",
+		"update my name to Fathah",
+		"please change my name to Fathah",
+		"set my preferred name as Fathah",
+		"CALL ME AS Fathah",
+	} {
+		if name, ok := requestedName(body); !ok || name != "Fathah" {
+			t.Errorf("requestedName(%q) = %q, %v", body, name, ok)
+		}
+	}
+	for _, body := range []string{"update my task as Fathah", "set my reminder to tomorrow", "call me at 1pm"} {
+		if IsNameRequest(body) {
+			t.Errorf("%q was interpreted as a name request", body)
+		}
 	}
 }
 

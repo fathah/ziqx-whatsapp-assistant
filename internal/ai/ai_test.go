@@ -397,3 +397,35 @@ func TestExplicitTaggedAssignmentUsesJevPriorityEvenWhenIntentIsUncertain(t *tes
 		t.Fatalf("did not create an assigned task with Jev priority: %+v (%v)", action, err)
 	}
 }
+
+func TestExplicitSelfAssignmentKeepsSenderWhenJevSelectsReminder(t *testing.T) {
+	const message = "assign to me to deploy wusooly api at 12pm"
+	const title = "deploy wusooly api"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jev" {
+			var req choiceRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.State["message"] != message || req.Questions["priority"].Type != "choice" {
+				t.Errorf("unexpected Jev request: %+v (%v)", req, err)
+			}
+			fmt.Fprint(w, `{"answers":{"intent":{"type":"choice","choice":"one_time_reminder","confidence":1,"probabilities":{"one_time_reminder":1}},"record":{"type":"choice","choice":"task","probabilities":{"task":1}},"priority":{"type":"choice","choice":"3"}}}`)
+			return
+		}
+		var req struct{ Messages []chatMessage }
+		var input map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 ||
+			json.Unmarshal([]byte(req.Messages[1].Content), &input) != nil || input["intent"] != "create_reminder" ||
+			input["message"] != title+" at 12pm" || input["direct_assignment"] != "true" {
+			t.Errorf("unexpected task extraction request: %+v (%v)", input, err)
+		}
+		content := `{"title":"deploy wusooly api","remind_at":"12:00 PM"}`
+		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+	}))
+	defer server.Close()
+	client := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
+	sent := time.Date(2026, 12, 2, 11, 4, 0, 0, time.FixedZone("IST", 19800))
+	action, err := client.Interpret(t.Context(), message, group.ReplyContext{}, sent, "Asia/Kolkata", nil, 0)
+	if err != nil || action.Kind != group.CreateReminder || !action.AssignToSender || len(action.Recipients) != 0 ||
+		action.Title != title || action.RemindAt != "2026-12-02 12:00" || action.Priority != 3 {
+		t.Fatalf("unexpected self-assigned task: %+v (%v)", action, err)
+	}
+}
