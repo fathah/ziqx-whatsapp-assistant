@@ -132,6 +132,8 @@ type Service struct {
 type Message struct {
 	Channel, Sender, ID, Body, Original string
 	QuotedTask, ReplyTo, BotQuote       string
+	SenderAlt                           string
+	QuotedMessages                      []QuotedMessage
 	Time                                time.Time
 	Mentions                            []string
 	Personal                            bool
@@ -202,6 +204,11 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	if quote.BotMessage != "" && pending != nil {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_bot_quotes (inbox_seq,text,earlier_request,earlier_request_at,task_id,source_seq)
 			VALUES (?, substr(?,1,2000), ?, ?, ?, ?)`, seq, quote.BotMessage, quote.EarlierRequest, quote.EarlierRequestAt, quote.TaskID, quote.sourceSeq); err != nil {
+			return err
+		}
+	}
+	if pending != nil {
+		if err := saveReplyChain(ctx, tx, seq, m, quote.BotMessage); err != nil {
 			return err
 		}
 	}
@@ -390,25 +397,30 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	var seq, received, completionID int64
 	var channel, body, storedMentions, sender, senderAlt string
 	var quote ReplyContext
+	var replyChain string
 	var draftJSON sql.NullString
 	var personal bool
 	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal,
 		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,''),
 		COALESCE(b.text,''), COALESCE(b.earlier_request,''), COALESCE(b.earlier_request_at,0), COALESCE(b.task_id,0),
-		COALESCE(b.source_seq,0), d.draft
+		COALESCE(b.source_seq,0), d.draft, COALESCE(r.chain,'[]')
 		FROM inbox i JOIN channels c ON i.channel=c.jid
 		LEFT JOIN task_completion_events e ON i.seq=e.inbox_seq
 		LEFT JOIN inbox_task_quotes q ON i.seq=q.inbox_seq
 		LEFT JOIN inbox_bot_quotes b ON i.seq=b.inbox_seq
 		LEFT JOIN inbox_schedule_drafts d ON b.source_seq=d.inbox_seq
+		LEFT JOIN inbox_reply_chains r ON i.seq=r.inbox_seq
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
 		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt,
-		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON)
+		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON, &replyChain)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal([]byte(replyChain), &quote.Chain); err != nil {
 		return false, err
 	}
 

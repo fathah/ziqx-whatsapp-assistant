@@ -19,10 +19,10 @@ The `assistant-data` volume holds the WhatsApp device session, assistant state, 
 
 ## Use the assistant
 
-Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. When following up, use WhatsApp **Reply** on Ziqxy’s message. Ziqxy uses the quoted message and your new text together, and the wake word is optional. For example, reply `What do you mean by that?` to an answer or `Move this to tomorrow at 9 AM` to a task reminder.
+Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. When following up, use WhatsApp **Reply** on Ziqxy’s message. The wake word is optional. Ziqxy uses your new text and up to 12 turns from the same-chat reply chain when they’re available. For example, reply `What do you mean by that?` to an answer or `Move this to tomorrow at 9 AM` to a task reminder.
 
 - `@ziqxy add a task to send the board pack tomorrow at 4pm`
-- `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. If the day or AM/PM is unclear, the assistant asks for it before scheduling.
+- `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. A clock time without a date means the next matching time that day in the assistant’s timezone. For example, at 6:49 AM, `remind me to deploy the website at 8:30` means 8:30 AM today.
 - If Ziqxy asks for a missing reminder detail, use WhatsApp **Reply** on its question and supply that detail, for example `11am`. The original requester can finish scheduling this way with the task, priority, and assignee already supplied.
 - Tasks and reminders are for everyone in the group by default. Jev uses native WhatsApp mentions to distinguish assignees and reminder recipients from people mentioned in context.
 - `BSNL WiFi is due, @Althaf @ziqxy` assigns the task to Althaf when his tag is a native WhatsApp mention. An assigned task with no time gets a reminder at 9:00 AM the next day. The reminder tags the assignee in the group and asks if they paid it.

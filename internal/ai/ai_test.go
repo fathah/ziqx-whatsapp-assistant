@@ -126,6 +126,75 @@ func TestScheduleResolutionUsesTheEarlierDateAndNewTime(t *testing.T) {
 	}
 }
 
+func TestClockOnlyReminderUsesLocalSendTimeAndQuotedAncestors(t *testing.T) {
+	zone := time.FixedZone("IST", 19800)
+	sent := time.Date(2026, 12, 2, 6, 49, 0, 0, zone)
+	const task = "Deploy the Coolteam website"
+	const followUp = "After the final review"
+	const message = "Remind me at 8:30"
+	assertState := func(input map[string]string) {
+		t.Helper()
+		chain := input["reply_chain_newest_first"]
+		if input["message"] != message || input["local_time"] != sent.Format(time.RFC3339) || input["timezone"] != "Asia/Kolkata" ||
+			!strings.HasPrefix(chain, `Assistant: "`+followUp+`"`) || !strings.Contains(chain, `"`+task+`"`) {
+			t.Errorf("unexpected AI context: %+v", input)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jev":
+			var req choiceRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			assertState(req.State)
+			fmt.Fprint(w, `{"answers":{"intent":{"type":"choice","choice":"self_reminder","confidence":1,"probabilities":{"self_reminder":1}}}}`)
+		case "/text":
+			var req struct{ Messages []chatMessage }
+			var input map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 || json.Unmarshal([]byte(req.Messages[1].Content), &input) != nil {
+				t.Errorf("unexpected extraction request: %+v (%v)", req, err)
+			}
+			assertState(input)
+			fields := `{"title":"` + task + `","remind_at":"8:30"}`
+			fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, fields)
+		}
+	}))
+	defer server.Close()
+	c := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
+	got, err := c.Interpret(t.Context(), message, group.ReplyContext{
+		BotMessage: followUp, Chain: []group.ReplyTurn{{Text: followUp, Assistant: true}, {Text: task, SentAt: sent.Add(-time.Minute).Unix()}},
+	}, sent, "Asia/Kolkata", nil, 0)
+	if err != nil || got.Kind != group.CreateReminder || !got.AssignToSender || got.Title != task || got.RemindAt != "2026-12-02 08:30" || got.MissingSchedule != "" {
+		t.Fatalf("unexpected reminder: %+v (%v)", got, err)
+	}
+}
+
+func TestResolveReminderTime(t *testing.T) {
+	morning := time.Date(2026, 12, 2, 6, 49, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, value, missing, message string
+		now                           time.Time
+		wantTime, wantMissing         string
+	}{
+		{"bare morning", "8:30", "", "", morning, "2026-12-02 08:30", ""},
+		{"bare evening", "8:30", "", "", morning.Add(3 * time.Hour), "2026-12-02 20:30", ""},
+		{"past explicit AM", "8:30 AM", "", "", morning.Add(3 * time.Hour), "2026-12-02 08:30", ""},
+		{"explicit PM", "12:30 PM", "", "", morning, "2026-12-02 12:30", ""},
+		{"24 hour", "15:40", "", "", morning, "2026-12-02 15:40", ""},
+		{"legacy day prompt", "", "day", "remind me to deploy coolteam website @ 9am", morning, "2026-12-02 09:00", ""},
+		{"explicit date and ambiguous time", "", "am_pm", "meeting tomorrow at 8:30", morning, "", "am_pm"},
+		{"explicit date and time", "2026-12-03 09:00", "", "", morning, "2026-12-03 09:00", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTime, gotMissing := resolveReminderTime(tc.value, tc.missing, tc.message, tc.now)
+			if gotTime != tc.wantTime || gotMissing != tc.wantMissing {
+				t.Fatalf("got %q and %q, want %q and %q", gotTime, gotMissing, tc.wantTime, tc.wantMissing)
+			}
+		})
+	}
+}
+
 func TestSchedulingTagsAssigneeAndKeepsContextMemberOutOfDelivery(t *testing.T) {
 	const message = "[member 1], please call [member 2] tomorrow at 4 PM"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

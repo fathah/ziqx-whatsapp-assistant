@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func (a scheduleTestAI) ResolveSchedule(_ context.Context, kind Kind, text strin
 func TestTimeOnlyReplyFinishesTheOriginalAssignedTask(t *testing.T) {
 	s, send, _ := testService(t)
 	ctx := t.Context()
-	const chat, requester, assignee = "111@g.us", "111@lid", "222@lid"
+	const chat, requester, requesterPhone, assignee = "111@g.us", "111@lid", "919000000001@s.whatsapp.net", "222@lid"
 	const question = "What time should I remind you?"
 	const request = "Contact Aimer for sales internship tomorrow. Assign to [member 1]"
 	const title = "Contact Aimer for sales internship"
@@ -65,7 +66,13 @@ func TestTimeOnlyReplyFinishesTheOriginalAssignedTask(t *testing.T) {
 	due := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 11, 0, 0, 0, time.UTC)
 	var resolutions int
 	s.AI = scheduleTestAI{
-		Interpreter: interpreterFunc(func(_ context.Context, text string, _ ReplyContext, _ time.Time, _ string, _ []string, mentions int) (Action, error) {
+		Interpreter: interpreterFunc(func(_ context.Context, text string, quote ReplyContext, _ time.Time, _ string, _ []string, mentions int) (Action, error) {
+			if text == "12pm" {
+				if quote.EarlierRequest != "" || !reflect.DeepEqual(quote.Chain, []ReplyTurn{{Text: question, Assistant: true}}) {
+					t.Fatalf("another member picked up the pending reminder: %+v", quote)
+				}
+				return Action{Kind: Chat, Reply: "That clarification is for the requester."}, nil
+			}
 			if text != request || mentions != 1 {
 				t.Fatalf("unexpected new intent: %q, mentions %d", text, mentions)
 			}
@@ -81,7 +88,10 @@ func TestTimeOnlyReplyFinishesTheOriginalAssignedTask(t *testing.T) {
 	}
 	requestAndSend := func(m Message) sentMessage {
 		t.Helper()
-		m.Channel, m.Sender, m.Time = chat, requester, stamp
+		m.Channel, m.Time = chat, stamp
+		if m.Sender == "" {
+			m.Sender = requester
+		}
 		if err := s.Enqueue(ctx, m); err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +111,8 @@ func TestTimeOnlyReplyFinishesTheOriginalAssignedTask(t *testing.T) {
 	if !strings.Contains(list.text, "no open tasks") {
 		t.Fatalf("explicit command did not take precedence: %q", list.text)
 	}
-	answer := requestAndSend(Message{ID: "follow-up", Body: "11am", ReplyTo: prompt.id, RequireBotReply: true})
+	requestAndSend(Message{ID: "other-member", Body: "12pm", Sender: assignee, ReplyTo: prompt.id, RequireBotReply: true})
+	answer := requestAndSend(Message{ID: "follow-up", Body: "11am", Sender: requesterPhone, SenderAlt: requester, ReplyTo: prompt.id, RequireBotReply: true})
 	if !strings.Contains(answer.text, "added #1") || !strings.Contains(answer.text, "11:00 UTC") || strings.Contains(answer.text, "Reply “done”") {
 		t.Fatalf("unexpected confirmation: %q", answer.text)
 	}
@@ -195,7 +206,7 @@ func TestAssignQuotedBugListCreatesSeparateTasks(t *testing.T) {
 			return Action{}, nil
 		}),
 		resolve: func(kind Kind, text string, quote ReplyContext) ScheduleResolution {
-			if kind != CreateReminder || text != "tomorrow 9am" || quote != (ReplyContext{}) {
+			if kind != CreateReminder || text != "tomorrow 9am" || !reflect.DeepEqual(quote, ReplyContext{}) {
 				t.Fatalf("unexpected schedule input: %s %q %+v", kind, text, quote)
 			}
 			return ScheduleResolution{RemindAt: due.Format("2006-01-02 15:04")}
@@ -302,6 +313,56 @@ func TestBotReplyUsesStoredContextInTheSameChat(t *testing.T) {
 	}
 	if matched, err := s.EnqueueTaskCompletion(ctx, TaskCompletion{Channel: chat, Sender: sender, ID: "done", TargetID: answerID, Time: time.Now()}); err != nil || matched {
 		t.Fatalf("ordinary bot answer matched task completion: %v (%v)", matched, err)
+	}
+}
+
+func TestNestedReplyRecoversEarlierStoredMessages(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat, sender = "111@g.us", "111@lid"
+	const task = "Deploy the Coolteam website"
+	const request, question = "Remind me about this at 9am", "What day should I remind you?"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	stamp := time.Now().Truncate(time.Second)
+	s.AI = interpreterFunc(func(_ context.Context, text string, reply ReplyContext, _ time.Time, _ string, _ []string, _ int) (Action, error) {
+		var want []ReplyTurn
+		answer := question
+		switch text {
+		case request:
+			want = []ReplyTurn{{Text: task}}
+		case "Today":
+			want = []ReplyTurn{{Text: question, Assistant: true}, {Text: request, SentAt: stamp.Unix()}, {Text: task}}
+			answer = "What time today?"
+		case "8:30am":
+			want = []ReplyTurn{{Text: "What time today?", Assistant: true}, {Text: "Today", SentAt: stamp.Unix()},
+				{Text: question, Assistant: true}, {Text: request, SentAt: stamp.Unix()}, {Text: task}}
+			answer = "Got it."
+		default:
+			t.Fatalf("unexpected message %q", text)
+		}
+		if !reflect.DeepEqual(reply.Chain, want) {
+			t.Fatalf("reply to %q got chain %+v, want %+v", text, reply.Chain, want)
+		}
+		return Action{Kind: Chat, Reply: answer}, nil
+	})
+	for i, message := range []Message{
+		{ID: "request", Body: request, QuotedMessages: []QuotedMessage{{ID: "task", Text: task}}},
+		{ID: "day", Body: "Today", RequireBotReply: true},
+		{ID: "clock", Body: "8:30am", RequireBotReply: true},
+	} {
+		message.Channel, message.Sender, message.Time = chat, sender, stamp
+		if i > 0 {
+			message.ReplyTo = send.sent[i-1].id
+		}
+		if err := s.Enqueue(ctx, message); err != nil {
+			t.Fatal(err)
+		}
+		if more, err := s.process(ctx); err != nil || !more {
+			t.Fatalf("process %q: %v (%v)", message.Body, more, err)
+		}
+		if sent, err := s.sendReply(ctx); err != nil || !sent {
+			t.Fatalf("send reply to %q: %v (%v)", message.Body, sent, err)
+		}
 	}
 }
 

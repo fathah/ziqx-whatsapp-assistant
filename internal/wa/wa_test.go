@@ -1,8 +1,11 @@
 package wa
 
 import (
+	"slices"
 	"testing"
 	"time"
+
+	"ziqx/whatsapp-assistant/internal/group"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -129,6 +132,33 @@ func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
 				t.Fatalf("unexpected quoted context: %+v", message)
 			}
 		})
+	}
+}
+
+func TestWhatsAppIncludesNestedQuotesInTheSameGroup(t *testing.T) {
+	bot := types.NewJID("111", types.HiddenUserServer)
+	sender := types.NewJID("222", types.HiddenUserServer)
+	chat := types.NewJID("123", types.GroupServer)
+	ancestor := &waE2E.ContextInfo{StanzaID: proto.String("ancestor"), RemoteJID: proto.String("999@g.us"),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String("Other group")}}
+	parent := &waE2E.ContextInfo{StanzaID: proto.String("parent"), Participant: proto.String(sender.String()),
+		QuotedMessage: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("Deploy the website"), ContextInfo: ancestor,
+		}}}
+	message := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text: proto.String("8:30"), ContextInfo: &waE2E.ContextInfo{
+			StanzaID: proto.String("question"), Participant: proto.String(bot.String()),
+			QuotedMessage: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String("What time?"), ContextInfo: parent,
+			}},
+		}}}
+	event := &events.Message{Message: message, Info: types.MessageInfo{MessageSource: types.MessageSource{
+		Chat: chat, Sender: sender, IsGroup: true,
+	}}}
+	got, ok := New("", "@ziqxy", nil).inbound(event, types.EmptyJID, bot)
+	want := []group.QuotedMessage{{ID: "question", Text: "What time?", Assistant: true}, {ID: "parent", Text: "Deploy the website"}}
+	if !ok || got.ReplyTo != "question" || !slices.Equal(got.QuotedMessages, want) {
+		t.Fatalf("unexpected nested quotes: %+v (%v)", got, ok)
 	}
 }
 

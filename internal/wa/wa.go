@@ -433,11 +433,40 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 			quotedTask = strings.TrimSpace(numericMention.ReplaceAllString(textBody(quote.GetQuotedMessage()), "a group member"))
 		}
 	}
+	var quotedMessages []group.QuotedMessage
+	var senderAlt string
+	if !personal {
+		quotedMessages = groupReplyChain(quote, chat.String(), ownPhone, ownLID)
+		if alt := info.SenderAlt.ToNonAD(); mentionable(alt) {
+			senderAlt = alt.String()
+		}
+	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
 		Original: original, Body: body, QuotedTask: quotedTask, ReplyTo: replyTo, BotQuote: botQuote,
-		Mentions: mentions, Personal: personal, RequireBotReply: !called,
+		SenderAlt: senderAlt, QuotedMessages: quotedMessages, Mentions: mentions, Personal: personal, RequireBotReply: !called,
 	}, true
+}
+
+func groupReplyChain(quote *waE2E.ContextInfo, chat string, ownPhone, ownLID types.JID) []group.QuotedMessage {
+	var chain []group.QuotedMessage
+	seen := make(map[string]bool)
+	for len(chain) < group.MaxReplyChain {
+		id, remote := quote.GetStanzaID(), quote.GetRemoteJID()
+		if id == "" || remote != "" && remote != chat || seen[id] {
+			break
+		}
+		seen[id] = true
+		quoted := quote.GetQuotedMessage()
+		text := strings.TrimSpace(numericMention.ReplaceAllString(textBody(quoted), "a group member"))
+		if isAuthCode(text) {
+			break
+		}
+		assistant := quote.GetParticipant() != "" && isBotMessageTarget(chat, id, remote, quote.GetParticipant(), ownPhone, ownLID)
+		chain = append(chain, group.QuotedMessage{ID: id, Text: text, Assistant: assistant})
+		quote = quoted.GetExtendedTextMessage().GetContextInfo()
+	}
+	return chain
 }
 
 func textBody(message *waE2E.Message) string {

@@ -108,6 +108,10 @@ func clearPending(ctx context.Context, tx *sql.Tx, jid string) error {
 		(SELECT seq FROM inbox WHERE channel=? AND body IS NOT NULL)`, jid); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_reply_chains WHERE inbox_seq IN
+		(SELECT seq FROM inbox WHERE channel=? AND body IS NOT NULL)`, jid); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_task_quotes WHERE inbox_seq IN
 		(SELECT seq FROM inbox WHERE channel=? AND body IS NOT NULL)`, jid); err != nil {
 		return err
