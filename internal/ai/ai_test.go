@@ -5,15 +5,30 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"ziqx/whatsapp-assistant/internal/group"
+	"ziqx/whatsapp-assistant/internal/sqlite"
 )
 
 func TestJevRoutesQuestionToStructuredTextProvider(t *testing.T) {
+	const jevPrompt = "Classify this as a question about payroll benefits."
+	const textPrompt = "Give a short and direct answer."
+	db, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "prompts.db"), PromptSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	prompts := &PromptStore{DB: db}
+	for name, instructions := range map[string]string{"jev.intent": jevPrompt, "text.group_answer": textPrompt} {
+		if err := prompts.Set(t.Context(), name, instructions); err != nil {
+			t.Fatal(err)
+		}
+	}
 	jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer jev-test" || r.URL.Path != "/v1/systemone" {
 			t.Errorf("unexpected Jev request: %s", r.URL.Path)
@@ -23,7 +38,7 @@ func TestJevRoutesQuestionToStructuredTextProvider(t *testing.T) {
 			Questions map[string]choiceQuestion `json:"questions"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.State["message"] != "What does EPF stand for?" ||
-			req.Questions["intent"].Criteria[group.Ask] == "" {
+			req.Questions["intent"].Criteria[group.Ask] == "" || req.Questions["intent"].Instructions != jevPrompt {
 			t.Errorf("unexpected Jev request data: %+v %v", req, err)
 		}
 		fmt.Fprint(w, `{"answers":{"intent":{"type":"choice","choice":"ask","confidence":0.95,"probabilities":{"ask":0.98}}}}`)
@@ -35,15 +50,16 @@ func TestJevRoutesQuestionToStructuredTextProvider(t *testing.T) {
 			ResponseFormat map[string]any `json:"response_format"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ResponseFormat["type"] != "json_schema" ||
-			len(req.Messages) != 2 || !strings.Contains(req.Messages[1].Content, "previous turn") {
+			len(req.Messages) != 2 || req.Messages[0].Content != textPrompt ||
+			!strings.Contains(req.Messages[1].Content, "previous turn") || !strings.Contains(req.Messages[1].Content, `"sender_preferred_name":"Boss"`) {
 			t.Errorf("unexpected text request: %+v %v", req, err)
 		}
 		fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"answer\":\"EPF stands for Employees' Provident Fund.\"}"}}]}`)
 	}))
 	defer text.Close()
 	c := Client{HTTP: text.Client(), JevURL: jev.URL + "/v1/systemone", JevKey: "jev-test", JevModel: "jev-latest",
-		TextURL: text.URL + "/v1/chat/completions", TextModel: "mock", JSONMode: "json_schema"}
-	answer, err := c.Interpret(t.Context(), "What does EPF stand for?", group.ReplyContext{}, time.Now(), "UTC", []string{"previous turn"}, 0)
+		TextURL: text.URL + "/v1/chat/completions", TextModel: "mock", JSONMode: "json_schema", Prompts: prompts}
+	answer, err := c.Interpret(t.Context(), "What does EPF stand for?", group.ReplyContext{SenderName: "Boss"}, time.Now(), "UTC", []string{"previous turn"}, 0)
 	if err != nil || answer.Kind != group.Ask || !strings.Contains(answer.Reply, "Provident Fund") {
 		t.Fatalf("unexpected reply: %+v %v", answer, err)
 	}

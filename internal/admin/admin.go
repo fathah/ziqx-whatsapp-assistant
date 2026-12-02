@@ -13,10 +13,10 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
+	"ziqx/whatsapp-assistant/internal/ai"
 	"ziqx/whatsapp-assistant/internal/group"
 )
 
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
     finished_at INTEGER NOT NULL,
     outcome TEXT NOT NULL
 );
-`
+` + ai.PromptSchema
 
 const sessionTTL = 30 * time.Minute
 
@@ -73,6 +73,12 @@ type Service struct {
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.home)
+	for _, path := range []string{"/tasks", "/reminders", "/people", "/memory", "/knowledge", "/prompts"} {
+		mux.HandleFunc("GET "+path, s.guard(s.manage))
+	}
+	for _, path := range []string{"/people", "/memory", "/knowledge", "/prompts"} {
+		mux.HandleFunc("POST "+path, s.guard(s.saveManagement))
+	}
 	mux.HandleFunc("POST /login", s.login)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /admin.css", s.asset("admin.css", "text/css; charset=utf-8"))
@@ -172,7 +178,16 @@ func (s *Service) guard(next func(http.ResponseWriter, *http.Request, session)) 
 			return
 		}
 		if r.Method == http.MethodPost {
-			r.Body = http.MaxBytesReader(w, r.Body, 4096)
+			limit := int64(4096)
+			switch r.URL.Path {
+			case "/memory":
+				limit += 3 * group.MaxMemoryBytes
+			case "/knowledge":
+				limit += 3 * group.MaxKnowledgeBytes
+			case "/prompts":
+				limit += 3 * ai.MaxPromptBytes
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 			if err := r.ParseForm(); err != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(sess.csrf)) != 1 {
 				http.Error(w, "invalid form", http.StatusForbidden)
 				return
@@ -328,16 +343,6 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request, sess session
 		s.fail(w, err)
 		return
 	}
-	tasks, err := s.Group.TaskList(ctx)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	reminders, err := s.Group.ReminderList(ctx)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
 	jobs := []job{{Name: "Reminders", Spec: s.ReminderCron}, {Name: "Cleanup", Spec: s.CleanupCron}}
 	for i := range jobs {
 		entry := &jobs[i]
@@ -347,27 +352,11 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request, sess session
 			return
 		}
 	}
-	names := make(map[string]string, len(channels))
-	for _, channel := range channels {
-		if channel.Name != "" {
-			names[channel.JID] = channel.Name
-		} else {
-			names[channel.JID] = channel.JID
-		}
-	}
-	s.render(w, http.StatusOK, "dashboard.html", struct {
-		State, CSRF, Message, WakeWord, Expiry string
-		Paused, AuthEnabled, TestPollEnabled   bool
-		Location                               *time.Location
-		Channels                               []group.Channel
-		Tasks                                  []group.Task
-		Reminders                              []group.Reminder
-		Jobs                                   []job
-		Names                                  map[string]string
-	}{
-		s.WhatsApp.State(), sess.csrf, message, s.Group.WakeWord, strconv.FormatInt(sess.expiry, 10),
-		paused, s.AuthEnabled, s.SendTestPoll != nil, s.Location, channels, tasks, reminders, jobs, names,
-	})
+	data := s.viewData(sess, "Dashboard")
+	data.State, data.WakeWord, data.Message = s.WhatsApp.State(), s.Group.WakeWord, message
+	data.Paused, data.AuthEnabled, data.TestPollEnabled = paused, s.AuthEnabled, s.SendTestPoll != nil
+	data.Channels, data.Jobs = channels, jobs
+	s.render(w, http.StatusOK, "dashboard.html", data)
 }
 
 func (s *Service) render(w http.ResponseWriter, status int, name string, data any) {

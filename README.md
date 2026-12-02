@@ -32,6 +32,7 @@ Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp men
 - `@ziqxy remind us about abc.com renewal every year on November 20th` schedules a yearly reminder. Calendar dates without a stated time for annual reminders use 9:00 AM. Yearly reminders keep their original timezone. A missed reminder is sent after reconnecting, and multiple missed yearly occurrences produce one catch-up.
 - `What does EPF stand for, @ziqxy?` routes the question through Jev to the text provider.
 - `@ziqxy /task memory renewal` searches saved mentions in the current chat. Use it without a search phrase for the latest entries. The assistant saves every addressed text it processes in approved groups or private chats. The text model can receive up to eight recent turns from the same chat when answering a question. Stored messages remain in SQLite across restarts.
+- `@ziqxy call me as Fathah` saves your preferred name. Repeat it with a new name to replace it. In a direct chat you can omit the wake word. Ask `@ziqxy what's my name?` to check. Ziqxy uses saved names in task confirmations and reminders.
 
 Say `@ziqxy add a P1 task to pay the bill tomorrow at 9am` to set the priority when creating a task. You can specify P1 through P5. When you leave out the priority, Jev assigns one based on the task's importance and urgency. The first reminder goes out at the scheduled time. Follow-ups repeat while the task is open, with the interval measured from the last successful send.
 
@@ -48,6 +49,20 @@ Tasks default to P4 when Jev is unavailable or returns no priority. Existing tas
 Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. You can also use WhatsApp **Reply** on Ziqxy’s task confirmation, assignment message, or reminder and send `change to P1`. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending. If the new interval has already elapsed, the reminder is due at the next scheduler check.
 
 The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
+
+## Dashboard
+
+The top navigation opens separate pages for tasks, reminders, people, memory, the knowledge base, and AI prompts. In **People**, admins can edit the same preferred name a contact sets on WhatsApp. The directory includes senders and people tagged in requests, including those in previously saved activity.
+
+Use **Memory** to filter saved messages by chat, sender, or search text. An edit updates the text returned by memory search and used in future recent-chat context. Use **Knowledge base** to edit reference notes for a group or contact. Jev and the text model receive the current group’s notes and the sender’s contact notes for their requests. Use **AI prompts** to edit the instructions for individual Jev questions and for the text model’s conversation and task extraction. Saved changes take effect on subsequent requests.
+
+## Google Meet
+
+Enable the Google Calendar API for your OAuth project and obtain an offline refresh token for the calendar account. Use the `https://www.googleapis.com/auth/calendar.events.owned` scope for an owned calendar or `https://www.googleapis.com/auth/calendar.events` for a writable shared calendar. Set `GOOGLE_CALENDAR_CLIENT_ID`, `GOOGLE_CALENDAR_CLIENT_SECRET`, and `GOOGLE_CALENDAR_REFRESH_TOKEN` together. Set `GOOGLE_CALENDAR_ID` to select a calendar, or use the default `primary`. [Google OAuth setup](https://developers.google.com/identity/protocols/oauth2/web-server), [Calendar scopes](https://developers.google.com/workspace/calendar/api/auth)
+
+- `@ziqxy schedule a meeting 1pm` creates a 30-minute meeting for today in `TIMEZONE`. Use `@ziqxy schedule a meeting for tomorrow 1pm` to pick tomorrow. Ziqxy posts the Meet link in the same approved WhatsApp group.
+- Ziqxy posts the link again 10 minutes before the start and at the start time. A meeting scheduled less than 10 minutes ahead gets the confirmation and start reminder.
+- Reply to the confirmation or either reminder with `reschedule to tomorrow 2pm` or `hold it for now`. A hold removes the Calendar event and its pending WhatsApp reminders. Reply to the hold confirmation with a new time to schedule it again.
 
 ### ZIQX Crew food polls
 

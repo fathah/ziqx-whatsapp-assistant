@@ -115,7 +115,12 @@ func (s *Service) RecordFoodPollVote(ctx context.Context, vote FoodPollVote) err
 		return nil
 	}
 	sentAt := vote.Time.Unix()
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO food_poll_votes (channel, poll_id, voter, meals, sent_at, sender_time, event_id)
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `INSERT INTO food_poll_votes (channel, poll_id, voter, meals, sent_at, sender_time, event_id)
 		SELECT p.channel, p.message_id, ?, ?, ?, ?, ? FROM food_polls p JOIN channels c ON c.jid=p.channel
 		WHERE p.channel=? AND p.message_id=? AND p.opens_at<=? AND p.closes_at>?
 		AND c.approved=1 AND c.present=1 AND c.approved_since<=?
@@ -123,7 +128,19 @@ func (s *Service) RecordFoodPollVote(ctx context.Context, vote FoodPollVote) err
 			meals=excluded.meals, sent_at=excluded.sent_at, sender_time=excluded.sender_time, event_id=excluded.event_id
 		WHERE (excluded.sent_at, excluded.sender_time, excluded.event_id) > (sent_at, sender_time, event_id)`,
 		vote.Voter, vote.Meals, sentAt, vote.SenderTime, vote.EventID, vote.Channel, vote.PollID, sentAt, sentAt, sentAt)
-	return err
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		if err := s.observePerson(ctx, tx, vote.Voter, ""); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func foodPollTitle(day time.Time) string {

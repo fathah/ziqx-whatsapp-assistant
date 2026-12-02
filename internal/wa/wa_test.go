@@ -47,6 +47,24 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 	}
 }
 
+func TestPreferredNameCommandWorksInDirectChat(t *testing.T) {
+	phone := types.NewJID("919000000001", types.DefaultUserServer)
+	lid := types.NewJID("111", types.HiddenUserServer)
+	adapter := New("", "@ziqxy", nil)
+	event := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{
+		Chat: phone, Sender: phone, SenderAlt: lid,
+	}}, Message: &waE2E.Message{Conversation: proto.String("call me as Fathah")}}
+	if message, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID); !ok || !message.Personal ||
+		message.RequireBotReply || message.Sender != lid.String() || message.SenderAlt != phone.String() {
+		t.Fatalf("direct name command did not preserve the sender's identities: %+v (%v)", message, ok)
+	}
+	event.Info.Chat = types.NewJID("123", types.GroupServer)
+	event.Info.IsGroup = true
+	if _, ok := adapter.inbound(event, types.EmptyJID, types.EmptyJID); ok {
+		t.Fatal("a group message that did not address the bot was accepted")
+	}
+}
+
 func TestSelfReminderQuoteStaysInItsGroup(t *testing.T) {
 	chat := types.NewJID("123", types.GroupServer)
 	sender := types.NewJID("222", types.HiddenUserServer)

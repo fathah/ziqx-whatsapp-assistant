@@ -78,6 +78,9 @@ func (s *Service) EnqueueTaskCompletion(ctx context.Context, event TaskCompletio
 	if err != nil {
 		return true, err
 	}
+	if err := s.observePerson(ctx, tx, event.Sender, event.SenderAlt); err != nil {
+		return true, err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_completion_events (inbox_seq, task_id, sender_alt) VALUES (?, ?, ?)`,
 		seq, taskID, event.SenderAlt); err != nil {
 		return true, err

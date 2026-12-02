@@ -86,6 +86,43 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 	if !strings.Contains(page.Body.String(), "Send test poll") {
 		t.Fatal("dashboard does not show the test poll control")
 	}
+	if strings.Contains(page.Body.String(), "Open tasks") || strings.Contains(page.Body.String(), "Task and standalone reminders") {
+		t.Fatal("home still includes the task or reminder lists")
+	}
+	for path, title := range map[string]string{"/tasks": "Tasks", "/reminders": "Reminders", "/people": "People",
+		"/memory": "Memory", "/knowledge": "Knowledge base", "/prompts": "AI prompts"} {
+		view := request("GET", path, nil, cookie)
+		if view.Code != http.StatusOK || !strings.Contains(view.Body.String(), "<h1>"+title+"</h1>") ||
+			!strings.Contains(view.Body.String(), `href="`+path+`" aria-current="page"`) {
+			t.Fatalf("management page %s: %d %s", path, view.Code, view.Body)
+		}
+	}
+	const person = "222@lid"
+	if err := s.Group.Enqueue(t.Context(), group.Message{Channel: person, Sender: person, ID: "private",
+		Body: "remember original", Original: "remember original", Time: time.Now(), Personal: true}); err != nil {
+		t.Fatal(err)
+	}
+	changes := []struct{ path, key, value, check string }{
+		{"/people", "name", "Boss", `value="Boss"`},
+		{"/memory?edit=1", "text", "corrected memory", "corrected memory"},
+		{"/knowledge?scope=contact%3A222%40lid", "notes", "contact reference", "contact reference"},
+		{"/prompts?prompt=text.group_answer", "instructions", "Respond in one sentence.", "Respond in one sentence."},
+	}
+	for _, change := range changes {
+		fields := url.Values{change.key: {change.value}, "person": {person}}
+		if response := request("POST", change.path, fields, cookie); response.Code != http.StatusForbidden {
+			t.Fatalf("update without CSRF on %s: %d", change.path, response.Code)
+		}
+		fields.Set("csrf", match[1])
+		response := request("POST", change.path, fields, cookie)
+		if response.Code != http.StatusSeeOther {
+			t.Fatalf("save %s: %d %s", change.path, response.Code, response.Body)
+		}
+		result := request("GET", response.Header().Get("Location"), nil, cookie)
+		if result.Code != http.StatusOK || !strings.Contains(result.Body.String(), change.check) {
+			t.Fatalf("updated %s: %d %s", change.path, result.Code, result.Body)
+		}
+	}
 	if res := request("POST", "/food-polls/test", url.Values{"csrf": {match[1]}}, nil); res.Code != http.StatusSeeOther || testPolls != 0 {
 		t.Fatalf("unauthenticated request triggered a test poll: status %d, sends %d", res.Code, testPolls)
 	}

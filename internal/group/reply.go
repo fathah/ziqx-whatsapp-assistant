@@ -45,7 +45,10 @@ type ReplyTurn struct {
 
 type ReplyContext struct {
 	QuotedTask, BotMessage, EarlierRequest string
+	SenderName                             string
 	EarlierRequestAt, TaskID               int64
+	MeetingID, MeetingStartsAt             int64
+	MeetingNeedsTime                       bool
 	Chain                                  []ReplyTurn
 	sourceSeq                              int64
 }
@@ -143,6 +146,12 @@ func resolveBotReply(ctx context.Context, tx *sql.Tx, m Message) (ReplyContext, 
 	}
 	if m.Personal {
 		return reply, nil
+	}
+	err = tx.QueryRowContext(ctx, `SELECT meeting_id, needs_time, text FROM meeting_messages
+		WHERE channel=? AND message_id=?`, m.Channel, m.ReplyTo).
+		Scan(&reply.MeetingID, &reply.MeetingNeedsTime, &reply.BotMessage)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return reply, err
 	}
 	if reply.BotMessage == "" {
 		reply.BotMessage = m.BotQuote

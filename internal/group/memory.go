@@ -3,10 +3,119 @@ package group
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+const MemoryPageSize = 25
+const MaxMemoryBytes = 65536
+
+var (
+	ErrInvalidMemory = errors.New("Enter valid memory text of up to 65,536 bytes.")
+	ErrUnknownMemory = errors.New("Memory entry was not found.")
+)
+
+type MemoryChat struct {
+	JID, Name string
+	Personal  bool
+}
+
+type MemoryEntry struct {
+	ID, ReceivedAt     int64
+	Chat, Sender, Text string
+}
+
+type MemoryFilter struct {
+	Chat, Person, Search string
+	Before               int64
+}
+
+func (s *Service) MemoryChats(ctx context.Context) ([]MemoryChat, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT c.jid,
+		COALESCE(NULLIF(c.name,''), NULLIF(p.name,''), c.jid), c.personal
+		FROM channels c LEFT JOIN people p ON c.personal=1 AND (p.jid=c.jid OR p.phone_jid=c.jid)
+		WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.channel=c.jid AND i.memory<>'')
+		ORDER BY c.personal, 2 COLLATE NOCASE, c.jid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var chats []MemoryChat
+	for rows.Next() {
+		var chat MemoryChat
+		if err := rows.Scan(&chat.JID, &chat.Name, &chat.Personal); err != nil {
+			return nil, err
+		}
+		chats = append(chats, chat)
+	}
+	return chats, rows.Err()
+}
+
+func (s *Service) MemoryEntries(ctx context.Context, filter MemoryFilter) ([]MemoryEntry, error) {
+	var jid string
+	if filter.Person != "" {
+		err := s.DB.QueryRowContext(ctx, `SELECT jid FROM people
+			WHERE jid=? OR phone_jid=?`, filter.Person, filter.Person).Scan(&jid)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT i.seq, i.received_at,
+		COALESCE(NULLIF(c.name,''), CASE WHEN c.personal=1 THEN 'Private chat' END, c.jid),
+		COALESCE(NULLIF(p.name,''), i.sender), i.memory
+		FROM inbox i JOIN channels c ON i.channel=c.jid
+		LEFT JOIN people p ON p.jid=replace(replace(i.sender,'@hosted.lid','@lid'),'@hosted','@s.whatsapp.net')
+			OR p.phone_jid=replace(i.sender,'@hosted','@s.whatsapp.net')
+		WHERE i.memory<>'' AND (?='' OR i.channel=?) AND (?='' OR p.jid=?)
+			AND (?='' OR instr(lower(i.memory),lower(?))>0) AND (?=0 OR i.seq<?)
+		ORDER BY i.seq DESC LIMIT ?`, filter.Chat, filter.Chat, jid, jid, filter.Search, filter.Search,
+		filter.Before, filter.Before, MemoryPageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []MemoryEntry
+	for rows.Next() {
+		var entry MemoryEntry
+		if err := rows.Scan(&entry.ID, &entry.ReceivedAt, &entry.Chat, &entry.Sender, &entry.Text); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, rows.Err()
+}
+
+func (s *Service) MemoryText(ctx context.Context, id int64) (string, error) {
+	var value string
+	err := s.DB.QueryRowContext(ctx, `SELECT memory FROM inbox WHERE seq=? AND memory<>''`, id).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrUnknownMemory
+	}
+	return value, err
+}
+
+func (s *Service) SetMemoryEntry(ctx context.Context, id int64, value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > MaxMemoryBytes || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+		return ErrInvalidMemory
+	}
+	result, err := s.DB.ExecContext(ctx, `UPDATE inbox SET memory=?, context_text=? WHERE seq=? AND memory<>''`,
+		value, value, id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrUnknownMemory
+	}
+	return err
+}
 
 func (s *Service) memory(ctx context.Context, tx *sql.Tx, channel, query string, current int64) (string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT received_at, memory FROM inbox

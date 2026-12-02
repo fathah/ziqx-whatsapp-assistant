@@ -96,6 +96,22 @@ func (a *Adapter) NewMessageID() string {
 	return "3EB0" + strings.ToUpper(hex.EncodeToString(data[:]))
 }
 
+func (a *Adapter) LookupAlternateJID(ctx context.Context, address string) string {
+	client := a.client.Load()
+	if client == nil {
+		return ""
+	}
+	jid, err := types.ParseJID(address)
+	if err != nil || !mentionable(jid) {
+		return ""
+	}
+	alt, err := client.Store.GetAltJID(ctx, jid)
+	if err != nil || !mentionable(alt) {
+		return ""
+	}
+	return alt.ToNonAD().String()
+}
+
 func (a *Adapter) Send(ctx context.Context, channel, id, text string, mentions []string) error {
 	jid, err := types.ParseJID(channel)
 	if err != nil || jid.Server != types.GroupServer && !mentionable(jid) {
@@ -424,6 +440,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 			}
 		}
 	}
+	called = called || personal && group.IsNameRequest(body)
 	if !called && replyTo == "" {
 		return group.Message{}, false
 	}
@@ -437,9 +454,11 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	var senderAlt string
 	if !personal {
 		quotedMessages = groupReplyChain(quote, chat.String(), ownPhone, ownLID)
-		if alt := info.SenderAlt.ToNonAD(); mentionable(alt) {
-			senderAlt = alt.String()
-		}
+	}
+	if alt := info.Sender.ToNonAD(); alt != sender {
+		senderAlt = alt.String()
+	} else if alt := info.SenderAlt.ToNonAD(); mentionable(alt) {
+		senderAlt = alt.String()
 	}
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,

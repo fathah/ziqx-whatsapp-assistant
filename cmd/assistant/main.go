@@ -70,8 +70,16 @@ func run(ctx context.Context, log *slog.Logger) error {
 	defer groupDB.Close()
 
 	transport := wa.New(filepath.Join(cfg.dataDir, "whatsapp.db"), cfg.wakeWord, log)
-	assistant := &group.Service{DB: groupDB, AI: cfg.interpreter, Sender: transport,
-		Log: log, Location: cfg.location, WakeWord: cfg.wakeWord, VerificationPhone: cfg.authPhone}
+	assistant := &group.Service{DB: groupDB, Sender: transport,
+		Log: log, Location: cfg.location, WakeWord: cfg.wakeWord, VerificationPhone: cfg.authPhone,
+		LookupAlternateJID: transport.LookupAlternateJID}
+	if cfg.interpreter != nil {
+		cfg.interpreter.Prompts = &ai.PromptStore{DB: adminDB}
+		assistant.AI = cfg.interpreter
+	}
+	if cfg.calendar != nil {
+		assistant.Calendar = cfg.calendar
+	}
 	panel := &admin.Service{DB: adminDB, Group: assistant, WhatsApp: transport, AuthEnabled: cfg.authEnabled,
 		Log: log, Password: cfg.adminPassword, Secure: !cfg.adminInsecure, Location: cfg.location,
 		ReminderCron: cfg.reminderCron, CleanupCron: cfg.cleanupCron,

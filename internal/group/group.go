@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
     id INTEGER PRIMARY KEY CHECK (id=1),
     phone TEXT NOT NULL
 );
-` + foodPollSchema + authReplySchema + taskCompletionSchema + botQuoteSchema
+` + foodPollSchema + authReplySchema + taskCompletionSchema + botQuoteSchema + peopleSchema + knowledgeSchema + meetingSchema
 
 func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	db, err := sqlite.Open(ctx, path, Schema)
@@ -119,14 +119,16 @@ type Sender interface {
 }
 
 type Service struct {
-	DB                *sql.DB
-	AI                Interpreter
-	Sender            Sender
-	Log               *slog.Logger
-	Location          *time.Location
-	WakeWord          string
-	VerificationPhone string
-	sends             sync.Mutex
+	DB                 *sql.DB
+	AI                 Interpreter
+	Sender             Sender
+	Log                *slog.Logger
+	Location           *time.Location
+	WakeWord           string
+	VerificationPhone  string
+	LookupAlternateJID func(context.Context, string) string
+	Calendar           MeetingCalendar
+	sends              sync.Mutex
 }
 
 type Message struct {
@@ -192,6 +194,14 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	if err != nil {
 		return err
 	}
+	if err := s.observePerson(ctx, tx, m.Sender, m.SenderAlt); err != nil {
+		return err
+	}
+	for _, jid := range m.Mentions {
+		if err := s.observePerson(ctx, tx, jid, ""); err != nil {
+			return err
+		}
+	}
 	if m.QuotedTask != "" && !m.Personal && pending != nil && UsesQuotedTask(m.Body) {
 		limit := 500
 		if quotedAssignment(m.Body) != nil {
@@ -204,6 +214,12 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	if quote.BotMessage != "" && pending != nil {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_bot_quotes (inbox_seq,text,earlier_request,earlier_request_at,task_id,source_seq)
 			VALUES (?, substr(?,1,2000), ?, ?, ?, ?)`, seq, quote.BotMessage, quote.EarlierRequest, quote.EarlierRequestAt, quote.TaskID, quote.sourceSeq); err != nil {
+			return err
+		}
+	}
+	if quote.MeetingID > 0 && pending != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_meeting_quotes (inbox_seq, meeting_id, needs_time) VALUES (?, ?, ?)`,
+			seq, quote.MeetingID, quote.MeetingNeedsTime); err != nil {
 			return err
 		}
 	}
@@ -251,6 +267,17 @@ func (s *Service) TaskList(ctx context.Context) ([]Task, error) {
 func (s *Service) Run(ctx context.Context) {
 	var workers sync.WaitGroup
 	workers.Go(func() { s.runWorker(ctx, "process chat requests", s.process) })
+	if s.Calendar != nil {
+		workers.Go(func() { s.runWorker(ctx, "sync Google Meet with Calendar", s.syncMeeting) })
+		workers.Go(func() {
+			s.runWorker(ctx, "send Google Meet messages", func(ctx context.Context) (bool, error) {
+				if !s.Sender.Ready() {
+					return false, nil
+				}
+				return s.sendMeetingMessage(ctx)
+			})
+		})
+	}
 	workers.Go(func() {
 		s.runWorker(ctx, "send chat replies", func(ctx context.Context) (bool, error) {
 			if !s.Sender.Ready() {
@@ -336,6 +363,9 @@ func (s *Service) interpret(ctx context.Context, body string, quote ReplyContext
 		return Action{}, "Who should take that task? Tag the person you want to assign it to."
 	}
 	if reply := casualReply(body); reply != "" {
+		if reply == "Hey 👋" && quote.SenderName != "" {
+			return Action{}, "Hey " + quote.SenderName + " 👋"
+		}
 		return Action{}, reply
 	}
 	taskText, priority, err := parsePriorityTaskRequest(body)
@@ -403,17 +433,21 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal,
 		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,''),
 		COALESCE(b.text,''), COALESCE(b.earlier_request,''), COALESCE(b.earlier_request_at,0), COALESCE(b.task_id,0),
-		COALESCE(b.source_seq,0), d.draft, COALESCE(r.chain,'[]')
+		COALESCE(b.source_seq,0), d.draft, COALESCE(r.chain,'[]'), COALESCE(m.meeting_id,0), COALESCE(m.needs_time,0),
+		COALESCE(linked_meeting.starts_at,0)
 		FROM inbox i JOIN channels c ON i.channel=c.jid
 		LEFT JOIN task_completion_events e ON i.seq=e.inbox_seq
 		LEFT JOIN inbox_task_quotes q ON i.seq=q.inbox_seq
 		LEFT JOIN inbox_bot_quotes b ON i.seq=b.inbox_seq
 		LEFT JOIN inbox_schedule_drafts d ON b.source_seq=d.inbox_seq
 		LEFT JOIN inbox_reply_chains r ON i.seq=r.inbox_seq
+		LEFT JOIN inbox_meeting_quotes m ON i.seq=m.inbox_seq
+		LEFT JOIN meetings linked_meeting ON m.meeting_id=linked_meeting.id
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
 		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt,
-		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON, &replyChain)
+		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON, &replyChain,
+		&quote.MeetingID, &quote.MeetingNeedsTime, &quote.MeetingStartsAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -430,7 +464,28 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	var reminder int64
 	var resumed, nextDraft *scheduleDraft
 	now := time.Now()
-	if completionID == 0 {
+	name, setName := requestedName(body)
+	nameRequest := setName || asksName(body)
+	meeting := requestedMeeting(body, quote)
+	if completionID == 0 && !nameRequest {
+		if s.AI != nil && len(body) <= maxRequestBytes {
+			ctx, err = s.withKnowledge(ctx, channel, sender, personal)
+			if err != nil {
+				return false, err
+			}
+		}
+		if meeting.action != "" {
+			switch {
+			case personal:
+				output = "Ask me to schedule the meeting in the group where you want me to share it."
+			case s.Calendar == nil:
+				output = "Google Calendar isn’t connected yet."
+			case meeting.action != "hold":
+				meeting.startsAt, meeting.question = s.resolveMeetingTime(ctx, meeting, quote, time.Unix(received, 0), now)
+			}
+		}
+	}
+	if completionID == 0 && !nameRequest && meeting.action == "" {
 		command, _, _ := strings.Cut(strings.TrimSpace(body), " ")
 		isTaskCommand := strings.EqualFold(command, "/task")
 		if draftJSON.Valid && len(body) <= maxRequestBytes && !isTaskCommand {
@@ -455,6 +510,12 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			}
 			if len(mentions) == 1 && !strings.Contains(body, MentionLabel(0)) {
 				body = strings.ReplaceAll(body, "[mentioned person]", MentionLabel(0))
+			}
+			if !isTaskCommand {
+				quote.SenderName, err = personName(ctx, s.DB, sender)
+				if err != nil {
+					return false, err
+				}
 			}
 			action, output = s.interpret(ctx, body, quote, time.Unix(received, 0), history, len(mentions))
 			if action.AssignToSender {
@@ -536,11 +597,21 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM task_completion_events WHERE inbox_seq=?`, seq); err != nil {
 			return false, err
 		}
+	} else if nameRequest {
+		output, err = s.replyToNameRequest(ctx, tx, sender, name, setName, received)
+		if err != nil {
+			return false, err
+		}
+	} else if meeting.action != "" && output == "" {
+		output, linkedID, err = s.applyMeeting(ctx, tx, channel, meeting, now.Unix())
+		if err != nil {
+			return false, err
+		}
 	} else if output == "" && action.Kind != "" {
 		if action.Kind == Create || action.Kind == CreateReminder || action.Kind == Reassign {
 			linkedID = s.Sender.NewMessageID()
 		}
-		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, encodeMentions(assignees), linkedID)
+		output, err = s.apply(ctx, tx, channel, action, reminder, now.Unix(), seq, assignees, linkedID)
 		if err != nil {
 			return false, err
 		}
@@ -571,6 +642,11 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
+	if quote.MeetingID > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_meeting_quotes WHERE inbox_seq=?`, seq); err != nil {
+			return false, err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE inbox SET body=NULL, processed_at=?, reply=?, answer_text=?, reply_id=?, retry_at=? WHERE seq=?`,
 		now.Unix(), reply, reply, replyID, now.Unix(), seq)
 	if err != nil {
@@ -579,13 +655,23 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	return true, tx.Commit()
 }
 
-func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, assignees, replyID string) (string, error) {
+func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, recipients []string, replyID string) (string, error) {
+	assignees := encodeMentions(recipients)
 	audience := "everyone"
-	if assignees != "[]" {
+	var saved string
+	if len(recipients) > 0 {
 		audience = "the tagged folks"
-	}
-	if a.AssignToSender {
-		audience = "you"
+		if a.AssignToSender {
+			audience = "you"
+		}
+		var err error
+		saved, err = savedAudience(ctx, tx, recipients)
+		if err != nil {
+			return "", err
+		}
+		if saved != "" {
+			audience = saved
+		}
 	}
 	switch a.Kind {
 	case Create, CreateReminder:
@@ -613,6 +699,9 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 			return fmt.Sprintf("Assigned %d tasks to %s%s.\n• %s", len(titles), audience, s.reminderText(reminder), strings.Join(titles, "\n• ")), nil
 		}
 		text := fmt.Sprintf("Got it, added #%d for %s · %s · P%d%s", id, audience, a.Title, a.Priority, s.reminderText(reminder))
+		if saved != "" {
+			text = fmt.Sprintf("Task #%d assigned to %s · %s · P%d%s", id, audience, a.Title, a.Priority, s.reminderText(reminder))
+		}
 		return text, linkTaskReply(ctx, tx, channel, replyID, id)
 	case AnnualReminder, OneTimeReminder:
 		id, err := s.putReminder(ctx, tx, channel, Reminder{Title: a.Title, DueAt: reminder, AnnualDay: a.MonthDay, AnnualTime: a.TimeOfDay, Assignees: assignees, Payment: a.Payment})

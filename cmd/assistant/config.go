@@ -14,7 +14,7 @@ import (
 
 	"ziqx/whatsapp-assistant/internal/ai"
 	"ziqx/whatsapp-assistant/internal/auth"
-	"ziqx/whatsapp-assistant/internal/group"
+	"ziqx/whatsapp-assistant/internal/meet"
 )
 
 type config struct {
@@ -29,7 +29,8 @@ type config struct {
 	authKeyword                         string
 	businessID, appSecret, webhookToken string
 	authCallback                        *auth.Callback
-	interpreter                         group.Interpreter
+	interpreter                         *ai.Client
+	calendar                            *meet.Calendar
 }
 
 var (
@@ -96,6 +97,19 @@ func loadConfig() (config, error) {
 			return cfg, fmt.Errorf("ZAUTH_CALLBACK_ENDPOINT: %w", err)
 		}
 		cfg.authCallback = auth.NewCallback(callbackURL, callbackToken)
+	}
+
+	calendarClient, calendarSecret := env("GOOGLE_CALENDAR_CLIENT_ID", ""), env("GOOGLE_CALENDAR_CLIENT_SECRET", "")
+	calendarRefresh := env("GOOGLE_CALENDAR_REFRESH_TOKEN", "")
+	if calendarClient != "" || calendarSecret != "" || calendarRefresh != "" {
+		if calendarClient == "" || calendarSecret == "" || calendarRefresh == "" {
+			return cfg, errors.New("set GOOGLE_CALENDAR_CLIENT_ID, GOOGLE_CALENDAR_CLIENT_SECRET, and GOOGLE_CALENDAR_REFRESH_TOKEN together")
+		}
+		cfg.calendar = &meet.Calendar{ID: env("GOOGLE_CALENDAR_ID", "primary"), ClientID: calendarClient,
+			ClientSecret: calendarSecret, RefreshToken: calendarRefresh,
+			HTTP: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}}
 	}
 
 	jevKey := env("TYPESAFE_API_KEY", "")

@@ -57,6 +57,12 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	if err := json.Unmarshal([]byte(assigned), &mentions); err != nil {
 		return false, err
 	}
+	greeting := "Hey"
+	if audience, err := savedAudience(ctx, s.DB, mentions); err != nil {
+		return false, err
+	} else if audience != "" {
+		greeting += " " + audience
+	}
 	label := fmt.Sprintf("reminder #%d", id)
 	if taskID.Valid {
 		label = fmt.Sprintf("task #%d", taskID.Int64)
@@ -68,11 +74,11 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 	case len(mentions) == 0:
 		text = fmt.Sprintf("Hey everyone, quick reminder about %s (%s).", title, label)
 	case payment:
-		text = fmt.Sprintf("Hey, did you pay this yet? %s (%s)", title, label)
+		text = fmt.Sprintf("%s, did you pay this yet? %s (%s)", greeting, title, label)
 	case taskID.Valid:
-		text = fmt.Sprintf("Hey, is this done yet? %s (%s)", title, label)
+		text = fmt.Sprintf("%s, is this done yet? %s (%s)", greeting, title, label)
 	default:
-		text = fmt.Sprintf("Hey, quick reminder about %s (%s).", title, label)
+		text = fmt.Sprintf("%s, quick reminder about %s (%s).", greeting, title, label)
 	}
 	if taskID.Valid {
 		// Save the link before sending so a quick reaction or a retried send resolves to the same task.
