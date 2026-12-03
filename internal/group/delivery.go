@@ -86,9 +86,7 @@ func (s *Service) sendReminder(ctx context.Context) (bool, error) {
 			VALUES (?, ?, ?, 1) ON CONFLICT(channel, message_id) DO NOTHING`, channel, messageID, taskID.Int64); err != nil {
 			return false, err
 		}
-		if len(mentions) > 0 {
-			text += "\nReply “done” or react ✅ when it’s finished."
-		}
+		text += "\nReply “done” or react ✅ when it’s finished."
 	}
 	sent := s.deliver(ctx, channel, messageID, text, mentions)
 	if ctx.Err() != nil {

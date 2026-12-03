@@ -343,6 +343,9 @@ func (s *Service) interpret(ctx context.Context, body string, quote ReplyContext
 		}
 		return a, ""
 	}
+	if action, reply := parseCompletionRequest(body); action.Kind != "" || reply != "" {
+		return action, reply
+	}
 	if action, reply := parsePriorityChange(body); action.Kind != "" || reply != "" {
 		return action, reply
 	}
@@ -774,7 +777,18 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 		}
 		return text, nil
 	case Complete:
-		return completeTask(ctx, tx, channel, a.TaskID, now)
+		if len(a.TaskIDs) == 0 {
+			return completeTask(ctx, tx, channel, a.TaskID, now)
+		}
+		replies := make([]string, 0, len(a.TaskIDs))
+		for _, id := range a.TaskIDs {
+			reply, err := completeTask(ctx, tx, channel, id, now)
+			if err != nil {
+				return "", err
+			}
+			replies = append(replies, reply)
+		}
+		return strings.Join(replies, "\n"), nil
 	case CancelReminder:
 		result, err := tx.ExecContext(ctx, `UPDATE reminders SET cancelled_at=?, retry_at=NULL
 			WHERE channel=? AND id=? AND task_id IS NULL AND cancelled_at IS NULL AND retry_at IS NOT NULL`, now, channel, a.TaskID)

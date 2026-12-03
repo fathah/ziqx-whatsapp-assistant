@@ -35,6 +35,7 @@ type Action struct {
 	Title           string
 	Titles          []string `json:",omitempty"`
 	TaskID          int64
+	TaskIDs         []int64 `json:",omitempty"`
 	Priority        int
 	RemindAt        string
 	Query           string
@@ -256,6 +257,34 @@ func ExplicitTaskID(text string) (int64, bool) {
 	return id, err == nil
 }
 
+const completionTaskList = `(?:the )?(?:tasks? )?#[1-9][0-9]*(?:(?: *, *(?:and )?| (?:and )?)#[1-9][0-9]*)*`
+
+var completionRequest = regexp.MustCompile(`(?i)^(?:(?:can|could|would) you )?(?:please )?(?:mark ` + completionTaskList +
+	` (?:as )?(?:done|completed?)|(?:complete|finish|done) ` + completionTaskList + `)(?: please)?$`)
+
+func parseCompletionRequest(text string) (Action, string) {
+	text = strings.Join(strings.Fields(strings.TrimRight(strings.TrimSpace(text), ".!?")), " ")
+	if !completionRequest.MatchString(text) {
+		return Action{}, ""
+	}
+	var ids []int64
+	seen := make(map[int64]bool)
+	for _, match := range taskIDs.FindAllStringSubmatch(text, -1) {
+		id, err := strconv.ParseInt(match[1], 10, 64)
+		if err != nil {
+			return Action{}, fmt.Sprintf("Task number #%s is too large.", match[1])
+		}
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	if len(ids) == 1 {
+		return Action{Kind: Complete, TaskID: ids[0]}, ""
+	}
+	return Action{Kind: Complete, TaskIDs: ids}, ""
+}
+
 func (r ReplyContext) TaskIDForReply(text string) (int64, bool) {
 	if r.TaskID > 0 && !taskIDs.MatchString(text) {
 		return r.TaskID, true
@@ -337,6 +366,16 @@ func parseCommand(text string) (Action, error) {
 
 func (a Action) validate(now time.Time, local *time.Location) (Action, int64, error) {
 	a.Title = strings.Join(strings.Fields(a.Title), " ")
+	if len(a.TaskIDs) > 0 {
+		if a.Kind != Complete || a.TaskID != 0 {
+			return a, 0, ErrUnclear
+		}
+		for _, id := range a.TaskIDs {
+			if id <= 0 {
+				return a, 0, ErrUnclear
+			}
+		}
+	}
 	if a.AssignToSender && a.Kind != CreateReminder && a.Kind != Reassign {
 		return a, 0, ErrUnclear
 	}
@@ -359,7 +398,7 @@ func (a Action) validate(now time.Time, local *time.Location) (Action, int64, er
 			return a, 0, ErrUnclear
 		}
 	case Reschedule, Reassign, ChangePriority, Complete, CancelReminder:
-		if a.TaskID <= 0 || a.Title != "" {
+		if (a.TaskID <= 0 && len(a.TaskIDs) == 0) || a.Title != "" {
 			return a, 0, ErrUnclear
 		}
 		if a.Kind == ChangePriority && !validTaskPriority(a.Priority) {

@@ -101,7 +101,7 @@ func (s *Service) completeFromTaskMessage(ctx context.Context, tx *sql.Tx, chann
 	if err := json.Unmarshal([]byte(assigned), &assignees); err != nil {
 		return "", err
 	}
-	if !slices.Contains(assignees, sender) && (senderAlt == "" || !slices.Contains(assignees, senderAlt)) {
+	if len(assignees) > 0 && !slices.Contains(assignees, sender) && (senderAlt == "" || !slices.Contains(assignees, senderAlt)) {
 		return "", nil
 	}
 	return completeTask(ctx, tx, channel, taskID, now)

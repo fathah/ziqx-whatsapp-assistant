@@ -3,9 +3,58 @@ package group
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestCompleteNumberedTasksInOneMessage(t *testing.T) {
+	s, sender, _ := testService(t)
+	s.AI = nil
+	ctx := t.Context()
+	const chat, other = "111@g.us", "222@g.us"
+	for _, channel := range []string{chat, other} {
+		if err := s.ObserveGroup(ctx, channel, channel, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetApproval(ctx, channel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(channel, id, body string) string {
+		t.Helper()
+		if err := s.Enqueue(ctx, Message{Channel: channel, ID: id, Sender: "555@lid", Body: body, Time: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if processed, err := s.process(ctx); !processed || err != nil {
+			t.Fatalf("process %q: %v, %v", body, processed, err)
+		}
+		if sent, err := s.sendReply(ctx); !sent || err != nil {
+			t.Fatalf("send reply: %v, %v", sent, err)
+		}
+		return sender.sent[len(sender.sent)-1].text
+	}
+	due := time.Now().UTC().Add(time.Hour).Format("2006-01-02 15:04")
+	for i := 1; i <= 4; i++ {
+		request(chat, fmt.Sprint(i), fmt.Sprintf("/task add Item %d | %s", i, due))
+	}
+	request(other, "other", "/task add Another group's task | "+due)
+	if got := request(chat, "batch", "mark #1 #2 #3 as done"); got != "Nice, marked #1 done.\nNice, marked #2 done.\nNice, marked #3 done." {
+		t.Fatalf("batch reply = %q", got)
+	}
+	if got := request(chat, "mixed", "Please complete tasks #2, #4, #4, and #99."); got != "No open task #2 in this group.\nNice, marked #4 done.\nNo open task #99 in this group." {
+		t.Fatalf("mixed reply = %q", got)
+	}
+	for channel, wantOpen := range map[string]int{chat: 0, other: 1} {
+		var open, pending int
+		err := s.DB.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM tasks WHERE channel=? AND completed_at IS NULL),
+			(SELECT COUNT(*) FROM reminders WHERE channel=? AND retry_at IS NOT NULL)`, channel, channel).Scan(&open, &pending)
+		if err != nil || open != wantOpen || pending != wantOpen {
+			t.Fatalf("channel %s: %d open tasks, %d pending reminders, error %v", channel, open, pending, err)
+		}
+	}
+}
 
 func TestTaskCompletionShortcuts(t *testing.T) {
 	s, sender, model := testService(t)
@@ -108,6 +157,34 @@ func TestTaskCompletionShortcuts(t *testing.T) {
 		assertCompletion(taskID, true)
 		if sent, err := s.sendReply(ctx); !sent || err != nil || sender.sent[len(sender.sent)-1].text != fmt.Sprintf("Nice, marked #%d done.", taskID) {
 			t.Fatalf("reaction confirmation failed: %v, %v, %+v", sent, err, sender.sent)
+		}
+	}
+	for _, shortcut := range []struct {
+		id       int64
+		name     string
+		reaction bool
+	}{
+		{4, "everyone-quoted-done", false},
+		{5, "everyone-checked", true},
+	} {
+		create(shortcut.id)
+		command("reassign-"+shortcut.name, fmt.Sprintf("reassign task #%d to everyone", shortcut.id), "")
+		if _, err := s.DB.ExecContext(ctx, `UPDATE reminders SET sent_at=?, retry_at=1 WHERE channel=? AND task_id=?`,
+			time.Now().Add(-time.Hour).Unix(), chat, shortcut.id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Reminders(ctx); err != nil {
+			t.Fatal(err)
+		}
+		reminder := sender.sent[len(sender.sent)-1]
+		if !strings.HasPrefix(reminder.text, "Hey everyone, is this done yet?") {
+			t.Fatalf("expected a group reminder, got %q", reminder.text)
+		}
+		complete(chat, shortcut.name, reminder.id, "777@lid", "", shortcut.reaction, true)
+		assertCompletion(shortcut.id, true)
+		want := fmt.Sprintf("Nice, marked #%d done.", shortcut.id)
+		if sent, err := s.sendReply(ctx); !sent || err != nil || sender.sent[len(sender.sent)-1].text != want {
+			t.Fatalf("everyone completion reply failed: %v, %v, %+v", sent, err, sender.sent)
 		}
 	}
 	if len(model.sentHistory) != 0 {
