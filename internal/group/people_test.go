@@ -27,11 +27,11 @@ func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
 		}
 	}
 	request(Message{Channel: chat, Sender: author, ID: "tag", Body: "/task add Check inventory", Mentions: []string{phone}},
-		"for the tagged folks")
+		"👤 Assigned to the tagged folks")
 	request(Message{Channel: lid, Sender: lid, SenderAlt: phone, ID: "fathah", Body: "call me as Fathah", Personal: true},
 		"I’ll call you Fathah")
 	request(Message{Channel: chat, Sender: author, ID: "first", Body: "/task add Send invoice", Mentions: []string{phone}},
-		"Task #2 assigned to Fathah")
+		"📋 Task #2 · Send invoice\n👤 Assigned to Fathah\n🚩 Priority P4")
 	request(Message{Channel: chat, Sender: phone, ID: "boss", Body: "update my as Boss"}, "I’ll call you Boss")
 	request(Message{Channel: chat, Sender: lid, ID: "hello", Body: "hello"}, "Hey Boss")
 

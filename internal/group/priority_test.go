@@ -67,8 +67,12 @@ func TestCreateTaskWithExplicitPriority(t *testing.T) {
 				}
 				return
 			}
+			want := fmt.Sprintf("📋 Task #1 · Pay the bill\n👤 Assigned to everyone\n🚩 Priority P%d", tc.priority)
+			if tc.reminder {
+				want += "\n⏰ Reminder " + due.Format("2006-01-02 15:04 MST")
+			}
 			if len(tasks) != 1 || tasks[0].Title != "Pay the bill" || tasks[0].Priority != tc.priority || tasks[0].RemindAt.Valid != tc.reminder ||
-				tc.reminder && tasks[0].RemindAt.Int64 != due.Unix() || !strings.Contains(sender.sent[0].text, fmt.Sprintf("· P%d", tc.priority)) {
+				tc.reminder && tasks[0].RemindAt.Int64 != due.Unix() || sender.sent[0].text != want {
 				t.Fatalf("created task: %+v, reply %q", tasks, sender.sent[0].text)
 			}
 		})
@@ -185,8 +189,8 @@ func TestManualPriorityChangeUpdatesOnlyPendingFollowUps(t *testing.T) {
 	}
 
 	first := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Minute)
-	command(chat, "/task add Review report | "+first.Format("2006-01-02 15:04"), "added #1")
-	command(other, "/task add Check inventory", "added #1")
+	command(chat, "/task add Review report | "+first.Format("2006-01-02 15:04"), "Task #1")
+	command(other, "/task add Check inventory", "Task #1")
 	command(chat, "change task #1 to P2", "Task #1 is now P2.")
 	command(chat, "change task #1 to P6", "Choose a priority from P1 to P5.")
 	assertTask(chat, 2, first.Unix())
@@ -241,12 +245,12 @@ func TestPriorityReplyChangesTheLinkedTask(t *testing.T) {
 		}
 	}
 
-	command(chat, "add", "/task add Pay the bill", "", "added #4", "222@lid")
+	command(chat, "add", "/task add Pay the bill", "", "Task #4", "222@lid")
 	if strings.Contains(sender.sent[0].text, "Reply “done”") {
 		t.Fatalf("scheduling confirmation included completion instructions: %q", sender.sent[0].text)
 	}
 	assignment := sender.sent[0].id
-	command(other, "add-other", "/task add Other task", "", "added #4")
+	command(other, "add-other", "/task add Other task", "", "Task #4")
 	command(other, "cross-group", "set this as P1", assignment, "")
 	command(chat, "unlinked", "set this as P1", "unrelated-message", "")
 	command(chat, "invalid", "set this as P6", assignment, "Choose a priority from P1 to P5.")

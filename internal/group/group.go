@@ -661,14 +661,12 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Action, reminder, now, seq int64, recipients []string, replyID string) (string, error) {
 	assignees := encodeMentions(recipients)
 	audience := "everyone"
-	var saved string
 	if len(recipients) > 0 {
 		audience = "the tagged folks"
 		if a.AssignToSender {
 			audience = "you"
 		}
-		var err error
-		saved, err = savedAudience(ctx, tx, recipients)
+		saved, err := savedAudience(ctx, tx, recipients)
 		if err != nil {
 			return "", err
 		}
@@ -698,14 +696,14 @@ func (s *Service) apply(ctx context.Context, tx *sql.Tx, channel string, a Actio
 				}
 			}
 		}
+		details := fmt.Sprintf("\n👤 Assigned to %s\n🚩 Priority P%d", audience, a.Priority)
+		if reminder > 0 {
+			details += "\n⏰ Reminder " + time.Unix(reminder, 0).In(s.Location).Format("2006-01-02 15:04 MST")
+		}
 		if len(titles) > 1 {
-			return fmt.Sprintf("Assigned %d tasks to %s%s.\n• %s", len(titles), audience, s.reminderText(reminder), strings.Join(titles, "\n• ")), nil
+			return fmt.Sprintf("📋 %d tasks assigned\n• %s%s", len(titles), strings.Join(titles, "\n• "), details), nil
 		}
-		text := fmt.Sprintf("Got it, added #%d for %s · %s · P%d%s", id, audience, a.Title, a.Priority, s.reminderText(reminder))
-		if saved != "" {
-			text = fmt.Sprintf("Task #%d assigned to %s · %s · P%d%s", id, audience, a.Title, a.Priority, s.reminderText(reminder))
-		}
-		return text, linkTaskReply(ctx, tx, channel, replyID, id)
+		return fmt.Sprintf("📋 Task #%d · %s%s", id, a.Title, details), linkTaskReply(ctx, tx, channel, replyID, id)
 	case AnnualReminder, OneTimeReminder:
 		id, err := s.putReminder(ctx, tx, channel, Reminder{Title: a.Title, DueAt: reminder, AnnualDay: a.MonthDay, AnnualTime: a.TimeOfDay, Assignees: assignees, Payment: a.Payment})
 		repeat := ""

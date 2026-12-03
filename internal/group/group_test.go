@@ -113,7 +113,8 @@ func TestTimeOnlyReplyFinishesTheOriginalAssignedTask(t *testing.T) {
 	}
 	requestAndSend(Message{ID: "other-member", Body: "12pm", Sender: assignee, ReplyTo: prompt.id, RequireBotReply: true})
 	answer := requestAndSend(Message{ID: "follow-up", Body: "11am", Sender: requesterPhone, SenderAlt: requester, ReplyTo: prompt.id, RequireBotReply: true})
-	if !strings.Contains(answer.text, "added #1") || !strings.Contains(answer.text, "11:00 UTC") || strings.Contains(answer.text, "Reply “done”") {
+	want := "📋 Task #1 · " + title + "\n👤 Assigned to the tagged folks\n🚩 Priority P2\n⏰ Reminder " + due.Format("2006-01-02 15:04 MST")
+	if answer.text != want {
 		t.Fatalf("unexpected confirmation: %q", answer.text)
 	}
 	duplicate := requestAndSend(Message{ID: "second-follow-up", Body: "11am", ReplyTo: prompt.id, RequireBotReply: true})
@@ -228,7 +229,8 @@ func TestAssignQuotedBugListCreatesSeparateTasks(t *testing.T) {
 	if delivered, err := s.sendReply(ctx); !delivered || err != nil {
 		t.Fatalf("could not send confirmation: %v (%v)", delivered, err)
 	}
-	if len(send.sent) != 1 || !strings.Contains(send.sent[0].text, "Assigned 3 tasks to you") || !strings.Contains(send.sent[0].text, "09:00 UTC") {
+	want := "📋 3 tasks assigned\n• " + strings.Join(titles, "\n• ") + "\n👤 Assigned to you\n🚩 Priority P4\n⏰ Reminder " + due.Format("2006-01-02 15:04 MST")
+	if len(send.sent) != 1 || send.sent[0].text != want {
 		t.Fatalf("unexpected confirmation: %+v", send.sent)
 	}
 	tasks, err := s.TaskList(ctx)
@@ -533,8 +535,8 @@ func TestReassignTaskWithNativeTagAndKeepReminder(t *testing.T) {
 		channel, body, want string
 		mentions            []string
 	}{
-		{chat, "/task add Fill the container | " + due.Format("2006-01-02 15:04"), "added #1", nil},
-		{other, "/task add Same number, other group", "added #1", nil},
+		{chat, "/task add Fill the container | " + due.Format("2006-01-02 15:04"), "Task #1", nil},
+		{other, "/task add Same number, other group", "Task #1", nil},
 		{chat, "Change #1 everyone to CEO", "Tag them here", nil},
 		{chat, "Change the task #1 from everyone to CEO", "Tag them here", nil},
 		{chat, "assign task to remove [member 1]", "Tag the person you want to assign it to", []string{person}},
