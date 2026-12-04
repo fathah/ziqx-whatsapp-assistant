@@ -131,7 +131,7 @@ func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
 		{"reply to bot", "set this as P1??", "target", botLID.String(), chat.String(), true, "target"},
 		{"optional wake word", "@ziqxy set this as p2", "target", bot.String(), "", true, "target"},
 		{"no quote", "set this as P1", "", "", "", false, ""},
-		{"quote from another member", "set this as P1", "target", sender.String(), chat.String(), false, ""},
+		{"quote from another member", "set this as P1", "target", sender.String(), chat.String(), true, ""},
 		{"quote from another group", "set this as P1", "target", bot.String(), "999@g.us", false, ""},
 		{"ordinary reply", "Can you explain that?", "target", bot.String(), chat.String(), true, "target"},
 		{"quote with no author", "Can you explain that?", "target", "", chat.String(), true, "target"},
@@ -151,8 +151,12 @@ func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
 				t.Fatalf("unexpected priority reply: %+v (%v)", message, ok)
 			}
 			if ok && (message.RequireBotReply != (tc.name != "optional wake word") ||
-				tc.author != "" && message.BotQuote != "Here is my answer, a group member" || tc.author == "" && message.BotQuote != "") {
+				tc.wantTarget != "" && tc.author != "" && message.BotQuote != "Here is my answer, a group member" ||
+				(tc.author == "" || tc.wantTarget == "") && message.BotQuote != "") {
 				t.Fatalf("unexpected quoted context: %+v", message)
+			}
+			if tc.name == "quote from another member" && (len(message.QuotedMessages) != 1 || message.QuotedMessages[0].ID != "target") {
+				t.Fatalf("lost member reply link: %+v", message)
 			}
 		})
 	}

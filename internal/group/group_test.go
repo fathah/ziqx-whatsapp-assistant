@@ -207,7 +207,7 @@ func TestAssignQuotedBugListCreatesSeparateTasks(t *testing.T) {
 			return Action{}, nil
 		}),
 		resolve: func(kind Kind, text string, quote ReplyContext) ScheduleResolution {
-			if kind != CreateReminder || text != "tomorrow 9am" || !reflect.DeepEqual(quote, ReplyContext{}) {
+			if kind != CreateReminder || text != "tomorrow 9am" || !strings.Contains(quote.QuotedTask, titles[0]) {
 				t.Fatalf("unexpected schedule input: %s %q %+v", kind, text, quote)
 			}
 			return ScheduleResolution{RemindAt: due.Format("2006-01-02 15:04")}
@@ -368,6 +368,85 @@ func TestNestedReplyRecoversEarlierStoredMessages(t *testing.T) {
 	}
 }
 
+func TestMemberReplyThreadReachesAssistant(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat = "111@g.us"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	stamp := time.Now().Truncate(time.Second)
+	enqueue := func(channel, id, body string, parent QuotedMessage, untagged bool) {
+		t.Helper()
+		msg := Message{Channel: channel, ID: id, Sender: "111@lid", Time: stamp,
+			Body: body, RequireBotReply: untagged, QuotedMessages: []QuotedMessage{parent}}
+		if parent.Assistant {
+			msg.ReplyTo = parent.ID
+		}
+		if err := s.Enqueue(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// WhatsApp supplies only one hop in each event. Include a branch, a replay,
+	// and more than twelve turns to exercise ancestry independently of recency.
+	parent := QuotedMessage{ID: "A", Text: "Original design brief"}
+	want := []ReplyTurn{{Text: parent.Text}}
+	for i := 0; i < 14; i++ {
+		id := fmt.Sprintf("turn-%d", i)
+		body := fmt.Sprintf("Design revision %d", i)
+		enqueue(chat, id, body, parent, true)
+		enqueue(chat, id, body, parent, true)
+		enqueue(chat, "side-"+id, "Unrelated branch", parent, true)
+		want = append([]ReplyTurn{{Text: body, SentAt: stamp.Unix()}}, want...)
+		parent = QuotedMessage{ID: id, Text: body}
+	}
+	const other = "222@g.us"
+	addFoodPollTestGroup(t, s, other, "Other group", true)
+	enqueue(other, parent.ID, "Other thread", QuotedMessage{ID: "foreign", Text: "Private to other group"}, true)
+	enqueue("333@g.us", "ignored", "Unapproved", parent, true)
+	var count int
+	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM message_reply_links WHERE channel='333@g.us'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("saved unapproved reply: %d (%v)", count, err)
+	}
+	calls := 0
+	s.AI = interpreterFunc(func(_ context.Context, body string, reply ReplyContext, _ time.Time, _ string, _ []string, _ int) (Action, error) {
+		calls++
+		if body == "Design revision 3" && (len(reply.Chain) != 4 || reply.Chain[3].Text != "Original design brief") {
+			t.Fatalf("untagged reply lost earlier turns: %+v", reply.Chain)
+		}
+		return Action{}, ErrNoAction
+	})
+	for {
+		ok, err := s.process(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+	}
+	if calls != 29 {
+		t.Fatalf("expected each distinct approved reply to reach the AI once, got %d", calls)
+	}
+	s.AI = interpreterFunc(func(_ context.Context, body string, reply ReplyContext, _ time.Time, _ string, history []string, _ int) (Action, error) {
+		if !reflect.DeepEqual(reply.Chain, want) || strings.Contains(strings.Join(history, " "), "Unrelated branch") {
+			t.Fatalf("wrong context for %q: %+v, history %q", body, reply.Chain, history)
+		}
+		return Action{Kind: Chat, Reply: "Summary"}, nil
+	})
+	enqueue(chat, "tag", "Summarize this", parent, false)
+	for i := 0; i < 2; i++ {
+		if ok, err := s.process(ctx); !ok || err != nil {
+			t.Fatalf("process: %v (%v)", ok, err)
+		}
+		if ok, err := s.sendReply(ctx); !ok || err != nil {
+			t.Fatalf("deliver: %v (%v)", ok, err)
+		}
+		if i == 0 {
+			want = append([]ReplyTurn{{Text: "Summary", Assistant: true}, {Text: "Summarize this", SentAt: stamp.Unix()}}, want...)
+			enqueue(chat, "follow-up", "Explain", QuotedMessage{ID: send.sent[0].id, Assistant: true}, true)
+		}
+	}
+}
+
 func TestAmbiguousMeetingAsksForMissingSchedule(t *testing.T) {
 	now := time.Date(2026, time.November, 27, 16, 35, 0, 0, time.UTC)
 	_, when, err := (Action{
@@ -520,6 +599,51 @@ func TestRecurringReminderAndAssigneeSurviveQueuedDelivery(t *testing.T) {
 	}
 	if next.Format("01-02 15:04") != "11-20 09:00" || !next.After(time.Now()) {
 		t.Fatalf("next yearly occurrence %v", next)
+	}
+}
+
+func TestTaskNumberReplyRestoresOriginalAssignee(t *testing.T) {
+	s, send, _ := testService(t)
+	ctx := t.Context()
+	const chat, requester, owner = "111@g.us", "222@lid", "333@lid"
+	const request = "Assign this to [member 1]"
+	addFoodPollTestGroup(t, s, chat, "Crew", true)
+	s.AI = interpreterFunc(func(_ context.Context, text string, quote ReplyContext, _ time.Time, _ string, _ []string, mentions int) (Action, error) {
+		if text == request {
+			return Action{Kind: Chat, Reply: ReassignNumberPrompt}, nil
+		}
+		if text == "1" && quote.sourceSeq == 0 {
+			if mentions != 0 || quote.TaskID != 0 {
+				t.Fatalf("another member inherited the original request: %+v, mentions %d", quote, mentions)
+			}
+			return Action{Kind: Chat, Reply: "Which request?"}, nil
+		}
+		if text != "1" || quote.TaskID != 1 || quote.EarlierRequest != request || mentions != 1 {
+			t.Fatalf("lost assignment context: %q %+v, mentions %d", text, quote, mentions)
+		}
+		return Action{Kind: Reassign, TaskID: quote.TaskID, Recipients: []int{0}}, nil
+	})
+	message := func(sender, id, body, reply string, mentions ...string) sentMessage {
+		t.Helper()
+		if err := s.Enqueue(ctx, Message{Channel: chat, Sender: sender, ID: id, Body: body, ReplyTo: reply, Mentions: mentions, Time: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := s.process(ctx); !ok || err != nil {
+			t.Fatalf("process %q: %v (%v)", body, ok, err)
+		}
+		if ok, err := s.sendReply(ctx); !ok || err != nil {
+			t.Fatalf("deliver reply to %q: %v (%v)", body, ok, err)
+		}
+		return send.sent[len(send.sent)-1]
+	}
+	message(requester, "create", "/task add Logos", "")
+	question := message(requester, "assign", request, "", owner)
+	message(owner, "other-answer", "1", question.id)
+	answer := message(requester, "answer", "1", question.id)
+	var stored string
+	if err := s.DB.QueryRowContext(ctx, `SELECT assignees FROM tasks WHERE channel=? AND id=1`, chat).Scan(&stored); err != nil ||
+		stored != encodeMentions([]string{owner}) || !strings.Contains(answer.text, "task #1 is for") {
+		t.Fatalf("assignment after clarification: %q, %q (%v)", stored, answer.text, err)
 	}
 }
 

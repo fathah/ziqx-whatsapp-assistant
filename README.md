@@ -19,7 +19,7 @@ The `assistant-data` volume holds the WhatsApp device session, assistant state, 
 
 ## Use the assistant
 
-Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. When following up, use WhatsApp **Reply** on Ziqxy’s message. The wake word is optional. Ziqxy uses your new text and up to 12 turns from the same-chat reply chain when they’re available. For example, reply `What do you mean by that?` to an answer or `Move this to tomorrow at 9 AM` to a task reminder.
+Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. In an approved group, a WhatsApp text reply to another member or to Ziqxy can invoke the assistant without a tag. A tagged reply uses the same thread context. Ziqxy keeps the links between group replies so Jev and the text AI can follow a thread across messages from different people, even when WhatsApp quotes only the immediate parent. For older threads, context depends on the quotes WhatsApp supplies and the messages already saved.
 
 - `@ziqxy add a task to send the board pack tomorrow at 4pm`
 - `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. A clock time without a date means the next matching time that day in the assistant’s timezone. For example, at 6:49 AM, `remind me to deploy the website at 8:30` means 8:30 AM today.
@@ -96,7 +96,7 @@ Task and reminder IDs belong to the group. Dates use `TIMEZONE`, which defaults 
 
 ### AI providers
 
-Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.typesafe.ai/api/system-one). Jev produces typed choices for intent, payment, and task priority. Set `TEXT_API_BASE_URL` to the base path before `/chat/completions`, plus `TEXT_API_MODEL` and the provider's API key if required. The text provider returns structured JSON for task fields and answers. Use `TEXT_API_JSON_MODE=json_object` if the endpoint supports JSON mode without JSON Schema. Group members’ text is sent only on an addressed request. The Go service controls which operations are available and validates every action before execution. Neither provider receives verification data or access to shell, SQL, or cron execution.
+Set `TYPESAFE_API_KEY` for [TypeSafe’s System One endpoint](https://docs.typesafe.ai/api/system-one). Jev returns named JSON choices for intent, task name, priority, ownership, tagged members, and payment. It can select a task name already written in the current message or its reply chain. The text provider supplies a title when the task needs a new description and extracts the schedule. Set `TEXT_API_BASE_URL` to the base path before `/chat/completions`, plus `TEXT_API_MODEL` and the provider's API key if required. The text provider returns structured JSON for task fields and answers. Use `TEXT_API_JSON_MODE=json_object` if the endpoint supports JSON mode without JSON Schema. A group reply includes its available same-group ancestors in model requests. Standalone group messages still require a bot mention or wake word. The Go service controls which operations are available and validates every action before execution. Neither provider receives verification data or access to shell, SQL, or cron execution.
 
 ## Optional Ziqx Auth callback
 

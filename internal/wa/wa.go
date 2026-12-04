@@ -441,11 +441,8 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		}
 	}
 	called = called || personal && group.IsNameRequest(body)
-	if !called && replyTo == "" {
-		return group.Message{}, false
-	}
 	var quotedTask string
-	if called && !personal && group.UsesQuotedTask(body) {
+	if !personal && group.UsesQuotedTask(body) {
 		if quote.GetStanzaID() != "" && (remote == "" || remote == chat.String()) {
 			quotedTask = strings.TrimSpace(numericMention.ReplaceAllString(textBody(quote.GetQuotedMessage()), "a group member"))
 		}
@@ -454,6 +451,12 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	var senderAlt string
 	if !personal {
 		quotedMessages = groupReplyChain(quote, chat.String(), ownPhone, ownLID)
+	}
+	if !called && replyTo == "" && len(quotedMessages) == 0 {
+		return group.Message{}, false
+	}
+	if !called && !personal && isAuthCode(strings.TrimSpace(original)) {
+		return group.Message{}, false
 	}
 	if alt := info.Sender.ToNonAD(); alt != sender {
 		senderAlt = alt.String()
@@ -470,7 +473,7 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 func groupReplyChain(quote *waE2E.ContextInfo, chat string, ownPhone, ownLID types.JID) []group.QuotedMessage {
 	var chain []group.QuotedMessage
 	seen := make(map[string]bool)
-	for len(chain) < group.MaxReplyChain {
+	for {
 		id, remote := quote.GetStanzaID(), quote.GetRemoteJID()
 		if id == "" || remote != "" && remote != chat || seen[id] {
 			break

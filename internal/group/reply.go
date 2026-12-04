@@ -28,9 +28,17 @@ CREATE TABLE IF NOT EXISTS inbox_reply_chains (
     inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq),
     chain TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS message_reply_links (
+    channel TEXT NOT NULL REFERENCES channels(jid),
+    message_id TEXT NOT NULL,
+    sender_alt TEXT NOT NULL,
+    observed INTEGER NOT NULL,
+    parent_id TEXT NOT NULL,
+    parent_text TEXT NOT NULL,
+    parent_assistant INTEGER NOT NULL,
+    PRIMARY KEY (channel, message_id)
+);
 `
-
-const MaxReplyChain = 12
 
 type QuotedMessage struct {
 	ID, Text  string
@@ -41,6 +49,7 @@ type ReplyTurn struct {
 	Text      string `json:"text"`
 	Assistant bool   `json:"assistant,omitempty"`
 	SentAt    int64  `json:"sent_at,omitempty"`
+	TaskID    int64  `json:"task_id,omitempty"`
 }
 
 type ReplyContext struct {
@@ -98,8 +107,9 @@ func (s *Service) resumeSchedule(ctx context.Context, draftJSON, body string, qu
 	return &draft, "", nil
 }
 
-func (s *Service) assignQuotedTasks(ctx context.Context, quote, schedule string, now time.Time) (Action, string) {
-	if strings.TrimSpace(quote) == "" {
+func (s *Service) assignQuotedTasks(ctx context.Context, reply ReplyContext, schedule string, now time.Time) (Action, string) {
+	quote := reply.QuotedTask
+	if reply.BotMessage != "" || strings.TrimSpace(quote) == "" {
 		return Action{}, "Reply to the message with the tasks you want me to assign."
 	}
 	if len(quote) > maxRequestBytes {
@@ -119,7 +129,7 @@ func (s *Service) assignQuotedTasks(ctx context.Context, quote, schedule string,
 	if !ok {
 		return Action{}, "I need my text provider connected to help with that."
 	}
-	resolution, err := resolver.ResolveSchedule(ctx, CreateReminder, schedule, ReplyContext{}, now.In(s.Location), s.Location.String())
+	resolution, err := resolver.ResolveSchedule(ctx, CreateReminder, schedule, reply, now.In(s.Location), s.Location.String())
 	if errors.Is(err, ErrTextProviderMissing) {
 		return Action{}, "I need my text provider connected to help with that."
 	}
@@ -169,76 +179,103 @@ func resolveBotReply(ctx context.Context, tx *sql.Tx, m Message) (ReplyContext, 
 	return reply, err
 }
 
-func saveReplyChain(ctx context.Context, tx *sql.Tx, seq int64, m Message, botMessage string) error {
+// Store each edge once. WhatsApp often embeds only the immediate parent.
+func saveReplyLinks(ctx context.Context, tx *sql.Tx, m Message, botMessage string) error {
 	quotes := m.QuotedMessages
 	if m.Personal {
-		// Private replies can only quote a reply found in the assistant inbox.
 		quotes = nil
 	}
 	if botMessage != "" {
-		botQuote := QuotedMessage{ID: m.ReplyTo, Text: botMessage, Assistant: true}
-		if len(quotes) == 0 || quotes[0].ID != m.ReplyTo {
-			quotes = []QuotedMessage{botQuote}
+		parent := QuotedMessage{ID: m.ReplyTo, Text: botMessage, Assistant: true}
+		if len(quotes) > 0 && quotes[0].ID == m.ReplyTo {
+			quotes = append([]QuotedMessage{parent}, quotes[1:]...)
 		} else {
-			quotes = append([]QuotedMessage{botQuote}, quotes[1:]...)
+			quotes = []QuotedMessage{parent}
 		}
 	}
+	id := m.ID
+	for i, parent := range quotes {
+		_, err := tx.ExecContext(ctx, `INSERT INTO message_reply_links
+			(channel,message_id,sender_alt,observed,parent_id,parent_text,parent_assistant) VALUES (?,?,?,?,?,?,?)
+			ON CONFLICT(channel,message_id) DO UPDATE SET sender_alt=excluded.sender_alt, observed=1,
+			parent_id=excluded.parent_id, parent_text=excluded.parent_text, parent_assistant=excluded.parent_assistant
+			WHERE message_reply_links.observed=0 AND excluded.observed=1`,
+			m.Channel, id, m.SenderAlt, i == 0, parent.ID, parent.Text, parent.Assistant)
+		if err != nil {
+			return err
+		}
+		id = parent.ID
+	}
+	return nil
+}
 
+func loadReplyChain(ctx context.Context, db *sql.DB, channel, sender, messageID string) ([]ReplyTurn, error) {
 	var chain []ReplyTurn
-	for _, quoted := range quotes {
-		var text, answer, previous string
-		var sentAt int64
+	seen := map[string]bool{messageID: true}
+	var senderAlt string
+	current := messageID
+	for {
+		var parent QuotedMessage
+		var alt string
+		var linkedTask int64
+		err := db.QueryRowContext(ctx, `SELECT l.parent_id,l.parent_text,l.parent_assistant,l.sender_alt,COALESCE(t.task_id,0)
+			FROM message_reply_links l LEFT JOIN task_messages t ON t.channel=l.channel AND t.message_id=l.parent_id
+			WHERE l.channel=? AND l.message_id=?`, channel, current).
+			Scan(&parent.ID, &parent.Text, &parent.Assistant, &alt, &linkedTask)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if seen[parent.ID] {
+			break
+		}
+		seen[parent.ID] = true
+		if current == messageID {
+			senderAlt = alt
+		}
+		var requestID, request, answer, legacyChain string
+		var received int64
 		var otherMembersDraft bool
-		err := tx.QueryRowContext(ctx, `SELECT substr(i.context_text,1,2000), i.received_at,
+		err = db.QueryRowContext(ctx, `SELECT i.message_id, i.context_text, i.received_at,
 			COALESCE(CASE WHEN i.reply_id=? THEN i.answer_text END,''), COALESCE(r.chain,'[]'),
 			i.reply_id IS ? AND i.sender NOT IN (?,?) AND EXISTS (SELECT 1 FROM inbox_schedule_drafts WHERE inbox_seq=i.seq)
 			FROM inbox i LEFT JOIN inbox_reply_chains r ON r.inbox_seq=i.seq
-			WHERE i.channel=? AND i.seq<? AND (
-				(i.reply_id=? AND i.answer_text IS NOT NULL) OR (NOT ? AND i.message_id=?))
-			ORDER BY i.seq DESC LIMIT 1`, quoted.ID, quoted.ID, m.Sender, m.SenderAlt, m.Channel, seq,
-			quoted.ID, quoted.Assistant, quoted.ID).Scan(&text, &sentAt, &answer, &previous, &otherMembersDraft)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			WHERE i.channel=? AND ((i.reply_id=? AND i.answer_text IS NOT NULL) OR (NOT ? AND i.message_id=?))
+			ORDER BY i.seq DESC LIMIT 1`, parent.ID, parent.ID, sender, senderAlt, channel,
+			parent.ID, parent.Assistant, parent.ID).Scan(&requestID, &request, &received, &answer, &legacyChain, &otherMembersDraft)
+		if errors.Is(err, sql.ErrNoRows) {
+			chain = appendReplyTurn(chain, ReplyTurn{Text: parent.Text, Assistant: parent.Assistant, TaskID: linkedTask})
+			current = parent.ID
+			continue
 		}
-		chain = appendReplyTurn(chain, ReplyTurn{Text: answer, Assistant: true})
-		if otherMembersDraft {
-			// Only the original requester can carry a pending task into a schedule clarification.
+		if err != nil {
+			return nil, err
+		}
+		chain = appendReplyTurn(chain, ReplyTurn{Text: answer, Assistant: true, TaskID: linkedTask})
+		if otherMembersDraft || requestID != parent.ID && seen[requestID] {
 			break
 		}
-		if text != "" || answer != "" {
-			chain = appendReplyTurn(chain, ReplyTurn{Text: text, SentAt: sentAt})
+		chain = appendReplyTurn(chain, ReplyTurn{Text: request, SentAt: received})
+		seen[requestID] = true
+		current = requestID
+		if legacyChain != "[]" {
+			// Older installations saved the ancestors as a snapshot.
 			var ancestors []ReplyTurn
-			if err := json.Unmarshal([]byte(previous), &ancestors); err != nil {
-				return err
+			if err := json.Unmarshal([]byte(legacyChain), &ancestors); err != nil {
+				return nil, err
 			}
-			if len(ancestors) > 0 || answer != "" {
-				chain = append(chain, ancestors...)
-				break
-			}
-		} else {
-			chain = appendReplyTurn(chain, ReplyTurn{Text: quoted.Text, Assistant: quoted.Assistant})
-		}
-		if len(chain) >= MaxReplyChain {
+			chain = append(chain, ancestors...)
 			break
 		}
 	}
-	if len(chain) == 0 {
-		return nil
-	}
-	data, err := json.Marshal(chain[:min(len(chain), MaxReplyChain)])
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO inbox_reply_chains (inbox_seq, chain) VALUES (?, ?)`, seq, string(data))
-	return err
+	return chain, nil
 }
 
 func appendReplyTurn(chain []ReplyTurn, turn ReplyTurn) []ReplyTurn {
 	if turn.Text == "" {
 		return chain
-	}
-	if runes := []rune(turn.Text); len(runes) > 2000 {
-		turn.Text = string(runes[:2000])
 	}
 	return append(chain, turn)
 }

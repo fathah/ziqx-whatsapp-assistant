@@ -37,6 +37,11 @@ type choiceAnswer struct {
 	Probabilities map[group.Kind]float64 `json:"probabilities"`
 }
 
+func (a choiceAnswer) chose(value group.Kind) bool {
+	p := a.Probabilities[value]
+	return a.Type == "choice" && a.Choice == value && p >= 0.75 && p <= 1
+}
+
 type choiceRequest struct {
 	Model     string                    `json:"model"`
 	State     map[string]string         `json:"state"`
@@ -63,9 +68,9 @@ func readTaskPriority(answer choiceAnswer) int {
 	return group.DefaultTaskPriority
 }
 
-func (c *Client) ClassifyTaskPriority(ctx context.Context, title string) (int, error) {
+func (c *Client) ClassifyTaskPriority(ctx context.Context, title string, reply group.ReplyContext, received time.Time) (int, error) {
 	answers, err := c.choose(ctx, choiceRequest{
-		Model: c.JevModel, State: map[string]string{"message": title},
+		Model: c.JevModel, State: replyState(title, reply, received),
 		Questions: map[string]choiceQuestion{"priority": taskPriorityQuestion},
 	})
 	return readTaskPriority(answers["priority"]), err
@@ -123,6 +128,28 @@ const selfReminder group.Kind = "self_reminder"
 
 const clarifySelfTask = "What should I remind you to do? Name the task, or reply to the message that describes it."
 
+func taskNameChoices(message string, chain []group.ReplyTurn) (choiceQuestion, map[group.Kind]string) {
+	criteria := map[group.Kind]string{"extract": "A title must be composed from the request, or no task is being created."}
+	names := make(map[group.Kind]string)
+	add := func(key group.Kind, source, text string) {
+		title := strings.Join(strings.Fields(text), " ")
+		if title == "" || len(title) > 240 || strings.Contains(title, "[member ") {
+			return
+		}
+		criteria[key], names[key] = source, title
+	}
+	add("current", "Use the complete current message.", message)
+	for i, turn := range chain {
+		if len(criteria) == 255 { // System One Choice option limit.
+			break
+		}
+		if !turn.Assistant {
+			add(group.Kind(fmt.Sprintf("turn_%d", i+1)), fmt.Sprintf("Use the complete text of reply-chain turn %d (newest first).", i+1), turn.Text)
+		}
+	}
+	return choiceQuestion{Type: "choice", Instructions: jevTaskNameInstructions, Criteria: criteria}, names
+}
+
 func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyContext, now time.Time, zone string, history []string, mentionCount int) (group.Action, error) {
 	work, recipients := group.TaggedTaskAssignment(text, mentionCount)
 	selfWork := group.SelfTaskAssignment(text)
@@ -164,14 +191,30 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 				"task":     "A request to add a task or assign work to someone, with a date or time.",
 				"reminder": "A reminder, appointment, meeting, or other calendar note. No request to create or assign a tracked task.",
 			},
+		}, "owner": {
+			Type: "choice", Instructions: jevOwnerInstructions,
+			Criteria: map[group.Kind]string{
+				"sender":   "The sender explicitly takes the task, including 'assign me the logo designs' or 'give that one to me'.",
+				"everyone": "The sender explicitly assigns the work to the whole group.",
+				"other":    "A tagged or named person, an unspecified owner, or no task assignment.",
+			},
 		}, "priority": taskPriorityQuestion},
 	}
 	req.State["local_time"] = now.Format(time.RFC3339)
 	req.State["timezone"] = zone
+	nameQuestion, taskNames := taskNameChoices(text, reply.Chain)
+	if len(taskNames) > 0 {
+		req.Questions["task_name"] = nameQuestion
+	}
 	memberQuestions := make(map[int]string)
+	memberText := text
+	numberReply := reply.TaskID > 0 && reply.BotMessage == group.ReassignNumberPrompt && reply.EarlierRequest != ""
+	if numberReply {
+		memberText = reply.EarlierRequest
+	}
 	for index := range mentionCount {
 		label := group.MentionLabel(index)
-		if !strings.Contains(text, label) {
+		if !strings.Contains(memberText, label) {
 			continue
 		}
 		id := fmt.Sprintf("member_%d", index+1)
@@ -195,6 +238,9 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	if _, valid := criteria[answer.Choice]; directAssignment {
 		// The command already identifies the action and its assignee.
 		answer.Choice = group.CreateReminder
+	} else if numberReply {
+		// The requester supplied the missing ID for the reassignment we asked about.
+		answer.Choice = group.Reassign
 	} else if !valid || answer.Type != "choice" ||
 		answer.Confidence == nil || *answer.Confidence < 0.45 || *answer.Confidence > 1 || prob < 0.75 || prob > 1 {
 		return c.respond(ctx, group.Chat, req.State, history, true)
@@ -202,12 +248,28 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	if answer.Choice == "other" {
 		return c.respond(ctx, group.Chat, req.State, history, true)
 	}
+	owner := answers["owner"]
 	switch answer.Choice {
 	case group.Reassign:
-		if _, ok := group.ExplicitTaskID(text); !ok {
-			return group.Action{Kind: group.Chat, Reply: "Which task number should I update?"}, nil
+		id, ok := reply.TaskIDForReply(text)
+		if !ok {
+			return group.Action{Kind: group.Chat, Reply: group.ReassignNumberPrompt}, nil
 		}
-		return group.Action{Kind: group.Chat, Reply: group.ReassignPrompt}, nil
+		action := group.Action{Kind: group.Reassign, TaskID: id}
+		for index := range mentionCount {
+			member := answers[memberQuestions[index]]
+			if member.chose("assignee") {
+				action.Recipients = append(action.Recipients, index)
+			}
+		}
+		if len(action.Recipients) > 0 {
+			return action, nil
+		}
+		if owner.chose("sender") || owner.chose("everyone") {
+			action.AssignToSender = owner.Choice == "sender"
+			return action, nil
+		}
+		return group.Action{Kind: group.Chat, Reply: fmt.Sprintf("Who should take task #%d? Send “assign task #%d to” followed by their @mention, “me”, or “everyone”.", id, id)}, nil
 	case "contact":
 		return group.Action{Kind: group.Chat, Reply: "Want me to save that as a task? Tag someone if you want them to take it."}, nil
 	case "group_admin":
@@ -221,6 +283,9 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 		if group.UsesQuotedTask(text) && reply.QuotedTask == "" && reply.BotMessage == "" && len(reply.Chain) == 0 {
 			return group.Action{Kind: group.Chat, Reply: clarifySelfTask}, nil
 		}
+	} else if owner.chose("sender") && (action.Kind == group.Create || action.Kind == group.OneTimeReminder) {
+		action.Kind, action.AssignToSender = group.CreateReminder, true
+		work, directAssignment = text, true
 	}
 	var assignedWork bool
 	switch action.Kind {
@@ -268,6 +333,14 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	if action.Kind == group.Chat || action.Kind == group.Ask {
 		return c.respond(ctx, action.Kind, req.State, history, false)
 	}
+	var selectedTitle string
+	if name := answers["task_name"]; (action.Kind == group.Create || action.Kind == group.CreateReminder) && name.chose(name.Choice) {
+		selectedTitle = taskNames[name.Choice]
+		if action.Kind == group.Create && selectedTitle != "" {
+			action.Title = selectedTitle
+			return action, nil
+		}
+	}
 	if c.TextURL == "" {
 		return group.Action{}, group.ErrTextProviderMissing
 	}
@@ -285,6 +358,9 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	fields, err := c.extract(ctx, action.Kind, req.State, now, zone)
 	if err != nil {
 		return group.Action{}, err
+	}
+	if selectedTitle != "" {
+		fields.Title = selectedTitle
 	}
 	if action.AssignToSender && (strings.TrimSpace(fields.Title) == "" || group.UsesQuotedTask("remind me to "+fields.Title)) {
 		return group.Action{Kind: group.Chat, Reply: clarifySelfTask}, nil
@@ -318,6 +394,8 @@ func replyState(text string, reply group.ReplyContext, now time.Time) map[string
 	}
 	if reply.TaskID > 0 {
 		state["quoted_task_id"] = strconv.FormatInt(reply.TaskID, 10)
+	} else if id, ok := reply.TaskIDForReply(""); ok {
+		state["thread_task_id"] = strconv.FormatInt(id, 10)
 	}
 	if len(reply.Chain) > 0 {
 		var chain strings.Builder
@@ -547,6 +625,9 @@ func (c *Client) post(ctx context.Context, provider, endpoint, key string, paylo
 		return fmt.Errorf("%s request configuration is invalid", provider)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if questions, ok := payload.(choiceRequest); ok && questions.State["reply_chain_newest_first"] != "" {
+		req.Header.Set("TypeSafe-Danger-Zone-Long-Context", "true")
+	}
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}

@@ -148,11 +148,17 @@ func TestClockOnlyReminderUsesLocalSendTimeAndQuotedAncestors(t *testing.T) {
 	const task = "Deploy the Coolteam website"
 	const followUp = "After the final review"
 	const message = "Remind me at 8:30"
+	turns := []group.ReplyTurn{
+		{Text: followUp, Assistant: true}, {Text: "When is it ready?"},
+		{Text: "The build passed"}, {Text: task, SentAt: sent.Add(-time.Minute).Unix()},
+	}
+	wantChain := fmt.Sprintf("Assistant: %q\nMember: %q\nMember: %q\nMember %s: %q\n",
+		followUp, turns[1].Text, turns[2].Text, sent.Add(-time.Minute).Format(time.RFC3339), task)
 	assertState := func(input map[string]string) {
 		t.Helper()
 		chain := input["reply_chain_newest_first"]
 		if input["message"] != message || input["local_time"] != sent.Format(time.RFC3339) || input["timezone"] != "Asia/Kolkata" ||
-			!strings.HasPrefix(chain, `Assistant: "`+followUp+`"`) || !strings.Contains(chain, `"`+task+`"`) {
+			chain != wantChain {
 			t.Errorf("unexpected AI context: %+v", input)
 		}
 	}
@@ -164,7 +170,10 @@ func TestClockOnlyReminderUsesLocalSendTimeAndQuotedAncestors(t *testing.T) {
 				t.Error(err)
 			}
 			assertState(req.State)
-			fmt.Fprint(w, `{"answers":{"intent":{"type":"choice","choice":"self_reminder","confidence":1,"probabilities":{"self_reminder":1}}}}`)
+			if req.Questions["task_name"].Criteria["turn_4"] == "" || r.Header.Get("TypeSafe-Danger-Zone-Long-Context") != "true" {
+				t.Error("missing thread title option or long-context header")
+			}
+			fmt.Fprint(w, `{"answers":{"intent":{"type":"choice","choice":"self_reminder","confidence":1,"probabilities":{"self_reminder":1}},"task_name":{"type":"choice","choice":"turn_4","probabilities":{"turn_4":1}}}}`)
 		case "/text":
 			var req struct{ Messages []chatMessage }
 			var input map[string]string
@@ -172,14 +181,14 @@ func TestClockOnlyReminderUsesLocalSendTimeAndQuotedAncestors(t *testing.T) {
 				t.Errorf("unexpected extraction request: %+v (%v)", req, err)
 			}
 			assertState(input)
-			fields := `{"title":"` + task + `","remind_at":"8:30"}`
+			fields := `{"title":"Deploy","remind_at":"8:30"}`
 			fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, fields)
 		}
 	}))
 	defer server.Close()
 	c := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text", JSONMode: "json_schema"}
 	got, err := c.Interpret(t.Context(), message, group.ReplyContext{
-		BotMessage: followUp, Chain: []group.ReplyTurn{{Text: followUp, Assistant: true}, {Text: task, SentAt: sent.Add(-time.Minute).Unix()}},
+		BotMessage: followUp, Chain: turns,
 	}, sent, "Asia/Kolkata", nil, 0)
 	if err != nil || got.Kind != group.CreateReminder || !got.AssignToSender || got.Title != task || got.RemindAt != "2026-12-02 08:30" || got.MissingSchedule != "" {
 		t.Fatalf("unexpected reminder: %+v (%v)", got, err)
@@ -263,7 +272,7 @@ func TestClassifyTaskPriorityForCommandTitle(t *testing.T) {
 	}))
 	defer server.Close()
 	c := Client{HTTP: server.Client(), JevURL: server.URL}
-	if priority, err := c.ClassifyTaskPriority(t.Context(), title); err != nil || priority != 1 {
+	if priority, err := c.ClassifyTaskPriority(t.Context(), title, group.ReplyContext{}, time.Now()); err != nil || priority != 1 {
 		t.Fatalf("classified as P%d (%v)", priority, err)
 	}
 }
@@ -427,5 +436,55 @@ func TestExplicitSelfAssignmentKeepsSenderWhenJevSelectsReminder(t *testing.T) {
 	if err != nil || action.Kind != group.CreateReminder || !action.AssignToSender || len(action.Recipients) != 0 ||
 		action.Title != title || action.RemindAt != "2026-12-02 12:00" || action.Priority != 3 {
 		t.Fatalf("unexpected self-assigned task: %+v (%v)", action, err)
+	}
+}
+
+func TestJevTaskOwnerAndReplyContext(t *testing.T) {
+	const request = "Assign this to [member 1]"
+	for _, tc := range []struct {
+		name, message, intent string
+		reply                 group.ReplyContext
+		mentions              int
+	}{
+		{"self assignment", "Assign me Logos needed for: workforce, tasks, developers and invoice by tomorrow 5:00 PM", "one_time_reminder", group.ReplyContext{}, 0},
+		{"quoted confirmation", request, "reassign", group.ReplyContext{TaskID: 19}, 1},
+		{"task earlier in thread", request, "reassign", group.ReplyContext{Chain: []group.ReplyTurn{{Text: "This one"}, {Text: "Logo task", Assistant: true, TaskID: 19}}}, 1},
+		{"number clarification", "19", "other", group.ReplyContext{TaskID: 19, BotMessage: group.ReassignNumberPrompt, EarlierRequest: request}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/text" {
+					fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"title\":\"Design logos\",\"remind_at\":\"2026-12-05 17:00\"}"}}]}`)
+					return
+				}
+				var req choiceRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.State["message"] != tc.message || req.Questions["owner"].Type != "choice" {
+					t.Errorf("unexpected Jev input: %+v (%v)", req, err)
+					return
+				}
+				if tc.mentions > 0 && ((req.State["quoted_task_id"] != "19" && req.State["thread_task_id"] != "19") || req.Questions["member_1"].Type != "choice") {
+					t.Errorf("missing task or member context: %+v", req)
+				}
+				owner := "other"
+				if tc.mentions == 0 {
+					owner = "sender"
+				}
+				fmt.Fprintf(w, `{"answers":{"intent":{"type":"choice","choice":%q,"confidence":1,"probabilities":{%q:1}},"owner":{"type":"choice","choice":%q,"probabilities":{%q:1}},"member_1":{"type":"choice","choice":"assignee","probabilities":{"assignee":1}}}}`, tc.intent, tc.intent, owner, owner)
+			}))
+			defer server.Close()
+			client := Client{HTTP: server.Client(), JevURL: server.URL + "/jev", TextURL: server.URL + "/text"}
+			now := time.Date(2026, 12, 4, 15, 14, 0, 0, time.UTC)
+			action, err := client.Interpret(t.Context(), tc.message, tc.reply, now, "UTC", nil, tc.mentions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mentions == 0 {
+				if action.Kind != group.CreateReminder || !action.AssignToSender || action.RemindAt != "2026-12-05 17:00" {
+					t.Fatalf("unexpected self-assignment: %+v", action)
+				}
+			} else if action.Kind != group.Reassign || action.TaskID != 19 || !slices.Equal(action.Recipients, []int{0}) {
+				t.Fatalf("unexpected reassignment: %+v", action)
+			}
+		})
 	}
 }

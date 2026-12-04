@@ -175,8 +175,22 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 			// Run the numbered command using the task ID recorded for the quoted message.
 			pending = fmt.Sprintf("change task #%d to %s", quote.TaskID, code)
 		}
+		if pending != nil && quote.sourceSeq > 0 && quote.BotMessage == ReassignNumberPrompt {
+			if id, ok := clarificationTaskNumber(m.Body); ok {
+				// A number answers the same requester's question. Restore that request's
+				// native mentions so its member labels still refer to the right people.
+				var mentions string
+				if err := tx.QueryRowContext(ctx, `SELECT assignees FROM inbox WHERE seq=?`, quote.sourceSeq).Scan(&mentions); err != nil {
+					return err
+				}
+				if err := json.Unmarshal([]byte(mentions), &m.Mentions); err != nil {
+					return err
+				}
+				quote.TaskID = id
+			}
+		}
 	}
-	if m.RequireBotReply && quote.BotMessage == "" {
+	if m.RequireBotReply && quote.BotMessage == "" && (m.Personal || len(m.QuotedMessages) == 0) {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid, personal, approved) VALUES (?, ?, ?)`, m.Channel, m.Personal, m.Personal); err != nil {
@@ -223,10 +237,8 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 			return err
 		}
 	}
-	if pending != nil {
-		if err := saveReplyChain(ctx, tx, seq, m, quote.BotMessage); err != nil {
-			return err
-		}
+	if err := saveReplyLinks(ctx, tx, m, quote.BotMessage); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -355,12 +367,10 @@ func (s *Service) interpret(ctx context.Context, body string, quote ReplyContext
 	if action, reply := parseReassignment(body, mentionCount); action.Kind != "" || reply != "" {
 		return action, reply
 	}
-	if assignment := quotedAssignment(body); assignment != nil && quote.TaskID == 0 {
-		quotedTask := quote.QuotedTask
-		if quote.BotMessage != "" {
-			quotedTask = ""
+	if assignment := quotedAssignment(body); assignment != nil {
+		if _, linked := quote.TaskIDForReply(""); !linked {
+			return s.assignQuotedTasks(ctx, quote, assignment[1], now)
 		}
-		return s.assignQuotedTasks(ctx, quotedTask, assignment[1], now)
 	}
 	if missingTaskOwner.MatchString(strings.Trim(strings.Join(strings.Fields(body), " "), " .!?")) {
 		return Action{}, "Who should take that task? Tag the person you want to assign it to."
@@ -430,10 +440,10 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	var seq, received, completionID int64
 	var channel, body, storedMentions, sender, senderAlt string
 	var quote ReplyContext
-	var replyChain string
+	var replyChain, messageID string
 	var draftJSON sql.NullString
 	var personal bool
-	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.body, i.received_at, i.assignees, c.personal,
+	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.message_id, i.body, i.received_at, i.assignees, c.personal,
 		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,''),
 		COALESCE(b.text,''), COALESCE(b.earlier_request,''), COALESCE(b.earlier_request_at,0), COALESCE(b.task_id,0),
 		COALESCE(b.source_seq,0), d.draft, COALESCE(r.chain,'[]'), COALESCE(m.meeting_id,0), COALESCE(m.needs_time,0),
@@ -448,7 +458,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		LEFT JOIN meetings linked_meeting ON m.meeting_id=linked_meeting.id
 		WHERE i.body IS NOT NULL AND (SELECT value FROM settings WHERE name='paused')=0
 		  AND c.approved=1 AND c.present=1
-		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt,
+		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &messageID, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt,
 		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON, &replyChain,
 		&quote.MeetingID, &quote.MeetingNeedsTime, &quote.MeetingStartsAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -457,7 +467,12 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := json.Unmarshal([]byte(replyChain), &quote.Chain); err != nil {
+	if replyChain == "[]" {
+		quote.Chain, err = loadReplyChain(ctx, s.DB, channel, sender, messageID)
+	} else {
+		err = json.Unmarshal([]byte(replyChain), &quote.Chain)
+	}
+	if err != nil {
 		return false, err
 	}
 
@@ -501,7 +516,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			action, assignees = resumed.Action, resumed.Assignees
 		} else if output == "" {
 			var history []string
-			if s.AI != nil && len(body) <= maxRequestBytes && !isTaskCommand {
+			if s.AI != nil && len(quote.Chain) == 0 && len(body) <= maxRequestBytes && !isTaskCommand {
 				history, err = s.recentContext(ctx, channel, seq)
 				if err != nil {
 					return false, err
@@ -560,7 +575,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 				if len(action.Titles) > 0 {
 					title = strings.Join(action.Titles, "\n")
 				}
-				action.Priority = s.classifyTaskPriority(ctx, title)
+				action.Priority = s.classifyTaskPriority(ctx, title, quote, time.Unix(received, 0).In(s.Location))
 			}
 		}
 	}

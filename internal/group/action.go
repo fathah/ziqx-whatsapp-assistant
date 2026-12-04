@@ -56,11 +56,11 @@ const DefaultTaskPriority = 4
 
 func validTaskPriority(priority int) bool { return priority >= 1 && priority <= 5 }
 
-func (s *Service) classifyTaskPriority(ctx context.Context, title string) int {
+func (s *Service) classifyTaskPriority(ctx context.Context, title string, quote ReplyContext, received time.Time) int {
 	if classifier, ok := s.AI.(interface {
-		ClassifyTaskPriority(context.Context, string) (int, error)
+		ClassifyTaskPriority(context.Context, string, ReplyContext, time.Time) (int, error)
 	}); ok {
-		priority, err := classifier.ClassifyTaskPriority(ctx, title)
+		priority, err := classifier.ClassifyTaskPriority(ctx, title, quote, received)
 		if err != nil && ctx.Err() == nil {
 			s.Log.Warn("task priority classification unavailable", "error", err)
 		}
@@ -146,6 +146,13 @@ func quotedTaskTitles(quote string) []string {
 }
 
 const ReassignPrompt = "Who should take that task? Tag them here, or say “everyone.”"
+const ReassignNumberPrompt = "Which task number should I update?"
+
+func clarificationTaskNumber(text string) (int64, bool) {
+	number := strings.TrimPrefix(strings.TrimSpace(text), "#")
+	id, err := strconv.ParseInt(number, 10, 64)
+	return id, err == nil && id > 0 && strconv.FormatInt(id, 10) == number
+}
 
 func TaskPriorityReplyCode(text string) string {
 	parts := priorityReply.FindStringSubmatch(strings.Trim(strings.Join(strings.Fields(text), " "), " .!?"))
@@ -286,10 +293,22 @@ func parseCompletionRequest(text string) (Action, string) {
 }
 
 func (r ReplyContext) TaskIDForReply(text string) (int64, bool) {
-	if r.TaskID > 0 && !taskIDs.MatchString(text) {
+	if taskIDs.MatchString(text) {
+		return ExplicitTaskID(text)
+	}
+	if r.TaskID > 0 {
 		return r.TaskID, true
 	}
-	return ExplicitTaskID(text)
+	var id int64
+	for _, turn := range r.Chain {
+		if turn.TaskID > 0 {
+			if id != 0 && id != turn.TaskID {
+				return 0, false
+			}
+			id = turn.TaskID
+		}
+	}
+	return id, id > 0
 }
 
 func parseCommand(text string) (Action, error) {

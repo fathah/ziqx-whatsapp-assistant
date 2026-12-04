@@ -16,7 +16,7 @@ type priorityClassifier struct {
 	priority int
 }
 
-func (p priorityClassifier) ClassifyTaskPriority(context.Context, string) (int, error) {
+func (p priorityClassifier) ClassifyTaskPriority(context.Context, string, ReplyContext, time.Time) (int, error) {
 	return p.priority, nil
 }
 
