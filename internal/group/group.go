@@ -190,8 +190,15 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 			}
 		}
 	}
-	if m.RequireBotReply && quote.BotMessage == "" && (m.Personal || len(m.QuotedMessages) == 0) {
-		return nil
+	if m.RequireBotReply && quote.BotMessage == "" {
+		if m.Personal || len(m.QuotedMessages) == 0 {
+			return nil
+		}
+		parent := m.QuotedMessages[0]
+		if !parent.Assistant || parent.ID != m.ReplyTo {
+			// Keep the thread for later addressed requests without scheduling a response.
+			pending = nil
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channels (jid, personal, approved) VALUES (?, ?, ?)`, m.Channel, m.Personal, m.Personal); err != nil {
 		return err

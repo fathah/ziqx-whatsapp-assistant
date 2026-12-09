@@ -131,7 +131,7 @@ func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
 		{"reply to bot", "set this as P1??", "target", botLID.String(), chat.String(), true, "target"},
 		{"optional wake word", "@ziqxy set this as p2", "target", bot.String(), "", true, "target"},
 		{"no quote", "set this as P1", "", "", "", false, ""},
-		{"quote from another member", "set this as P1", "target", sender.String(), chat.String(), true, ""},
+		{"quote from another member", "@333 I will send", "target", sender.String(), chat.String(), true, ""},
 		{"quote from another group", "set this as P1", "target", bot.String(), "999@g.us", false, ""},
 		{"ordinary reply", "Can you explain that?", "target", bot.String(), chat.String(), true, "target"},
 		{"quote with no author", "Can you explain that?", "target", "", chat.String(), true, "target"},
@@ -145,6 +145,9 @@ func TestWhatsAppReplyAddressesZiqxy(t *testing.T) {
 						QuotedMessage: &waE2E.Message{Conversation: proto.String("Here is my answer, @12345678")},
 					},
 				}},
+			}
+			if tc.name == "quote from another member" {
+				event.Message.ExtendedTextMessage.ContextInfo.MentionedJID = []string{"333@lid"}
 			}
 			message, ok := adapter.inbound(event, bot, botLID)
 			if ok != tc.accept || message.ReplyTo != tc.wantTarget {

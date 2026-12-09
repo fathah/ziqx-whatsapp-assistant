@@ -19,7 +19,7 @@ The `assistant-data` volume holds the WhatsApp device session, assistant state, 
 
 ## Use the assistant
 
-Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. In an approved group, a WhatsApp text reply to another member or to Ziqxy can invoke the assistant without a tag. A tagged reply uses the same thread context. Ziqxy keeps the links between group replies so Jev and the text AI can follow a thread across messages from different people, even when WhatsApp quotes only the immediate parent. For older threads, context depends on the quotes WhatsApp supplies and the messages already saved.
+Call it by the wake word from `WAKE_WORD` or by choosing its native WhatsApp mention. In an approved group, you can also use WhatsApp **Reply** directly on Ziqxy’s message to continue without a tag. To bring Ziqxy into a reply to another member, mention Ziqxy or use its wake word in your reply. Ziqxy keeps the links between group replies so Jev and the text AI can follow a thread across messages from different people, even when WhatsApp quotes only the immediate parent. For older threads, context depends on the quotes WhatsApp supplies and the messages already saved.
 
 - `@ziqxy add a task to send the board pack tomorrow at 4pm`
 - `@ziqxy meeting with the team tomorrow at 3:40 PM` sets a one-time reminder. A clock time without a date means the next matching time that day in the assistant’s timezone. For example, at 6:49 AM, `remind me to deploy the website at 8:30` means 8:30 AM today.

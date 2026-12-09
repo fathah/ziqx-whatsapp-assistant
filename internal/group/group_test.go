@@ -304,6 +304,10 @@ func TestBotReplyUsesStoredContextInTheSameChat(t *testing.T) {
 	}
 	request(Message{Channel: chat, ID: "question", Body: question}, true)
 	answerID := send.sent[0].id
+	request(Message{Channel: chat, ID: "member-follow-up", Body: "I will send", RequireBotReply: true,
+		QuotedMessages: []QuotedMessage{{ID: "member-message", Text: "I tagged the team"}, {ID: answerID, Text: answer, Assistant: true}}}, false)
+	request(Message{Channel: chat, ID: "unknown-author", Body: "I will send", ReplyTo: "unknown", RequireBotReply: true,
+		QuotedMessages: []QuotedMessage{{ID: "unknown", Text: answer}}}, false)
 	request(Message{Channel: other, ID: "foreign", Body: "Can you explain that?", ReplyTo: answerID, RequireBotReply: true}, false)
 	request(Message{Channel: chat, ID: "follow-up", Body: "Can you explain that?", ReplyTo: answerID, BotQuote: "Use the stored answer", RequireBotReply: true}, true)
 	request(Message{Channel: chat, ID: "food-poll-reply", Body: "Is there a deadline?", ReplyTo: "food-poll", BotQuote: "Food poll closes at noon.", RequireBotReply: true}, true)
@@ -406,25 +410,8 @@ func TestMemberReplyThreadReachesAssistant(t *testing.T) {
 	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM message_reply_links WHERE channel='333@g.us'`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("saved unapproved reply: %d (%v)", count, err)
 	}
-	calls := 0
-	s.AI = interpreterFunc(func(_ context.Context, body string, reply ReplyContext, _ time.Time, _ string, _ []string, _ int) (Action, error) {
-		calls++
-		if body == "Design revision 3" && (len(reply.Chain) != 4 || reply.Chain[3].Text != "Original design brief") {
-			t.Fatalf("untagged reply lost earlier turns: %+v", reply.Chain)
-		}
-		return Action{}, ErrNoAction
-	})
-	for {
-		ok, err := s.process(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			break
-		}
-	}
-	if calls != 29 {
-		t.Fatalf("expected each distinct approved reply to reach the AI once, got %d", calls)
+	if processed, err := s.process(ctx); processed || err != nil {
+		t.Fatalf("untagged member conversation queued work: %v (%v)", processed, err)
 	}
 	s.AI = interpreterFunc(func(_ context.Context, body string, reply ReplyContext, _ time.Time, _ string, history []string, _ int) (Action, error) {
 		if !reflect.DeepEqual(reply.Chain, want) || strings.Contains(strings.Join(history, " "), "Unrelated branch") {
