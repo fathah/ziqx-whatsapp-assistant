@@ -4,18 +4,24 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"ziqx/whatsapp-assistant/internal/sqlite"
 )
 
 const crewJID = "100@g.us"
+
+var expectedFoodPollOptions = []string{"Breakfast", "Morning Tea", "Lunch", "Evening Tea", "Dinner"}
 
 type postedFoodPoll struct {
 	channel, id, title string
 	closes             time.Time
 	secret             []byte
+	options            []string
 }
 
 type foodPollTestTransport struct {
@@ -27,8 +33,8 @@ type foodPollTestTransport struct {
 
 func (f *foodPollTestTransport) FoodPollSyncPending() bool { return f.syncPending }
 
-func (f *foodPollTestTransport) SendFoodPoll(_ context.Context, channel, _ string, id, title string, closes time.Time, secret []byte) error {
-	f.posts = append(f.posts, postedFoodPoll{channel, id, title, closes, secret})
+func (f *foodPollTestTransport) SendFoodPoll(_ context.Context, channel, _ string, id, title string, closes time.Time, secret []byte, options []string) error {
+	f.posts = append(f.posts, postedFoodPoll{channel, id, title, closes, secret, options})
 	return f.err
 }
 
@@ -112,7 +118,8 @@ func TestFoodPollCutoffAndTargetedReminder(t *testing.T) {
 	}
 	today := transport.posts[3]
 	noon := pollTestTime(t, s.Location, "2026-12-07", "12:00")
-	if today.channel != crewJID || today.title != "Food for 8th Dec, Tue" || !today.closes.Equal(noon) {
+	if today.channel != crewJID || today.title != "Food for 8th Dec, Tue" || !today.closes.Equal(noon) ||
+		!slices.Equal(today.options, expectedFoodPollOptions) {
 		t.Fatalf("unexpected poll: %+v", today)
 	}
 	for _, tc := range []struct {
@@ -125,9 +132,9 @@ func TestFoodPollCutoffAndTargetedReminder(t *testing.T) {
 		{otherGroup, today.id, noon.Add(-time.Second), false},
 		{crewJID, "different-poll", noon.Add(-time.Second), false},
 	} {
-		tracked, err := s.TracksFoodPoll(t.Context(), tc.channel, tc.id, tc.at)
-		if err != nil || tracked != tc.want {
-			t.Fatalf("tracking returned %v, %v for %s %s", tracked, err, tc.channel, tc.id)
+		options, err := s.TrackedFoodPollOptions(t.Context(), tc.channel, tc.id, tc.at)
+		if err != nil || (options != nil) != tc.want || tc.want && !slices.Equal(options, expectedFoodPollOptions) {
+			t.Fatalf("tracking returned %v, %v for %s %s", options, err, tc.channel, tc.id)
 		}
 	}
 	vote(crewJID, today.id, "voted@lid", "2026-12-07", "10:00", 7)
@@ -146,21 +153,98 @@ func TestFoodPollCutoffAndTargetedReminder(t *testing.T) {
 		!slices.Equal(sender.sent[0].mentions, []string{"missing@lid", "withdrawn@lid"}) {
 		t.Fatalf("unexpected reminders: %+v", sender.sent)
 	}
-	vote(crewJID, today.id, "voted@lid", "2026-12-07", "11:59", 5)
+	vote(crewJID, today.id, "voted@lid", "2026-12-07", "11:59", 27) // Breakfast, both teas, and Dinner.
 	vote(crewJID, today.id, "voted@lid", "2026-12-07", "12:00", 1)
-	vote(crewJID, today.id, "new@lid", "2026-12-07", "11:59", 3)
+	vote(crewJID, today.id, "new@lid", "2026-12-07", "11:59", 5) // Breakfast and Lunch.
 	var meals uint8
 	err := s.DB.QueryRowContext(t.Context(), `SELECT meals FROM food_poll_votes WHERE channel=? AND poll_id=? AND voter=?`,
 		crewJID, today.id, "voted@lid").Scan(&meals)
-	if err != nil || meals != 5 {
+	if err != nil || meals != 27 {
 		t.Fatalf("expected last pre-noon vote, got %d (%v)", meals, err)
 	}
 	transport.syncPending = false
 	tick("2026-12-07", "12:01")
 	tick("2026-12-07", "12:02")
-	const tally = "8 Dec 2026, Tuesday\nBreakfast: 2\nLunch: 1\nDinner: 1"
+	const tally = "8 Dec 2026, Tuesday\nBreakfast: 2\nMorning Tea: 1\nLunch: 1\nEvening Tea: 1\nDinner: 1"
 	if len(sender.sent) != 2 || sender.sent[1].chat != crewJID || sender.sent[1].text != tally || len(sender.sent[1].mentions) != 0 {
 		t.Fatalf("unexpected poll totals: %+v", sender.sent)
+	}
+}
+
+func TestFoodPollTeaMigrationPreservesExistingPoll(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "assistant.db")
+	legacySchema := strings.Replace(Schema, "    "+foodPollTeaColumn+",\n", "", 1)
+	legacySchema = strings.Replace(legacySchema, "meals BETWEEN 0 AND 31", "meals BETWEEN 0 AND 7", 1)
+	db, err := sqlite.Open(ctx, path, legacySchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	const day, pollID = "2026-12-07", "existing-poll"
+	opens := pollTestTime(t, time.UTC, day, "09:00")
+	closes := opens.Add(3 * time.Hour)
+	secret := bytes.Repeat([]byte{7}, 32)
+	if _, err := db.ExecContext(ctx, `INSERT INTO channels (jid, name, approved) VALUES (?, ?, 1)`, crewJID, foodPollGroup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO food_polls (channel, day, message_id, secret, opens_at, closes_at, reminder_id)
+		VALUES (?, ?, ?, ?, ?, ?, 'reminder')`, crewJID, day, pollID, secret, opens.Unix(), closes.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO food_poll_votes (channel, poll_id, voter, meals, sent_at, sender_time, event_id)
+		VALUES (?, ?, 'voter@lid', 6, ?, 0, 'vote')`, crewJID, pollID, opens.Add(time.Minute).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { migrated.Close() })
+	s, sender, _ := testService(t)
+	s.DB = migrated
+	transport := &foodPollTestTransport{}
+	if err := s.FoodPolls(ctx, transport, opens); err != nil {
+		t.Fatal(err)
+	}
+	legacyOptions := []string{"Breakfast", "Lunch", "Dinner"}
+	if len(transport.posts) != 1 || transport.posts[0].id != pollID || !bytes.Equal(transport.posts[0].secret, secret) ||
+		!slices.Equal(transport.posts[0].options, legacyOptions) {
+		t.Fatalf("retry changed the existing poll: %+v", transport.posts)
+	}
+	options, err := s.TrackedFoodPollOptions(ctx, crewJID, pollID, opens)
+	if err != nil || !slices.Equal(options, legacyOptions) {
+		t.Fatalf("existing poll returned options %v (%v)", options, err)
+	}
+	if err := s.FoodPolls(ctx, transport, closes); err != nil {
+		t.Fatal(err)
+	}
+	const tally = "8 Dec 2026, Tuesday\nBreakfast: 0\nLunch: 1\nDinner: 1"
+	if len(sender.sent) != 1 || sender.sent[0].text != tally {
+		t.Fatalf("unexpected existing poll totals: %+v", sender.sent)
+	}
+
+	nextOpens := opens.AddDate(0, 0, 1)
+	if err := s.FoodPolls(ctx, transport, nextOpens); err != nil {
+		t.Fatal(err)
+	}
+	if len(transport.posts) != 2 || !slices.Equal(transport.posts[1].options, expectedFoodPollOptions) {
+		t.Fatalf("new poll options: %+v", transport.posts)
+	}
+	if err := s.RecordFoodPollVote(ctx, FoodPollVote{
+		Channel: crewJID, PollID: transport.posts[1].id, Voter: "voter@lid", EventID: "all-options", Time: nextOpens, Meals: 31,
+	}); err != nil {
+		t.Fatalf("all five options could not be recorded after migration: %v", err)
+	}
+	var meals uint8
+	err = migrated.QueryRowContext(ctx, `SELECT meals FROM food_poll_votes WHERE channel=? AND poll_id=? AND voter='voter@lid'`,
+		crewJID, transport.posts[1].id).Scan(&meals)
+	if err != nil || meals != 31 {
+		t.Fatalf("stored vote = %d (%v), want all five options", meals, err)
 	}
 }
 
@@ -235,6 +319,7 @@ func TestManualFoodPollUsesApprovedCrewWithoutAffectingSchedule(t *testing.T) {
 	}
 	post := transport.posts[0]
 	if post.channel != crewJID || !strings.HasPrefix(post.title, "TEST") || post.id == "" || len(post.secret) != 32 ||
+		!slices.Equal(post.options, expectedFoodPollOptions) ||
 		post.closes.Before(started.Add(10*time.Minute)) || post.closes.After(time.Now().Add(10*time.Minute)) {
 		t.Fatalf("unexpected test poll: %+v", post)
 	}
@@ -243,8 +328,8 @@ func TestManualFoodPollUsesApprovedCrewWithoutAffectingSchedule(t *testing.T) {
 	if err != nil || bound != 0 || scheduled != 0 {
 		t.Fatalf("test poll changed schedule state: %v, binding %d, scheduled polls %d", err, bound, scheduled)
 	}
-	if tracked, err := s.TracksFoodPoll(ctx, post.channel, post.id, time.Now()); err != nil || tracked {
-		t.Fatalf("would track votes in the test poll: %v, %v", tracked, err)
+	if options, err := s.TrackedFoodPollOptions(ctx, post.channel, post.id, time.Now()); err != nil || options != nil {
+		t.Fatalf("would track votes in the test poll: %v, %v", options, err)
 	}
 }
 

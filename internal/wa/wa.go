@@ -31,7 +31,7 @@ type Receiver interface {
 	EnqueueTaskCompletion(context.Context, group.TaskCompletion) (bool, error)
 	ObserveGroup(context.Context, string, string, bool) error
 	BindAccount(context.Context, string) error
-	TracksFoodPoll(context.Context, string, string, time.Time) (bool, error)
+	TrackedFoodPollOptions(context.Context, string, string, time.Time) ([]string, error)
 	RecordFoodPollVote(context.Context, group.FoodPollVote) error
 }
 

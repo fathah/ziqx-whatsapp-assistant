@@ -22,11 +22,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var foodPollTestOptions = []string{"Breakfast", "Morning Tea", "Lunch", "Evening Tea", "Dinner"}
+
 func TestNativeFoodPollPayload(t *testing.T) {
 	closes := time.Date(2026, 12, 7, 6, 30, 0, 0, time.UTC)
 	secret := bytes.Repeat([]byte{7}, 32)
 	const title = "Food for 8th Dec, Tue"
-	payload, err := proto.Marshal(foodPollMessage(title, closes, secret))
+	payload, err := proto.Marshal(foodPollMessage(title, closes, secret, foodPollTestOptions))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,14 +38,14 @@ func TestNativeFoodPollPayload(t *testing.T) {
 	}
 	poll := message.GetPollCreationMessageV6()
 	if message.GetPollCreationMessage() != nil || poll.GetEndTime() != closes.UnixMilli() || poll.GetName() != title ||
-		poll.GetSelectableOptionsCount() != 3 || !bytes.Equal(message.GetMessageContextInfo().GetMessageSecret(), secret) {
+		poll.GetSelectableOptionsCount() != 5 || !bytes.Equal(message.GetMessageContextInfo().GetMessageSecret(), secret) {
 		t.Fatalf("unexpected poll payload: %v", poll)
 	}
 	var labels []string
 	for _, option := range poll.GetOptions() {
 		labels = append(labels, option.GetOptionName())
 	}
-	if !slices.Equal(labels, []string{"Breakfast", "Lunch", "Dinner"}) {
+	if !slices.Equal(labels, foodPollTestOptions) {
 		t.Fatalf("unexpected poll options: %v", labels)
 	}
 }
@@ -85,7 +87,7 @@ func TestFoodPollEncryptedVoteAndWithdrawal(t *testing.T) {
 	bot := newClient(botPhone, botLID)
 	voter := newClient(voterPhone, voterLID)
 	adapter := New("", "@ziqxy", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	receiver := &foodPollVoteReceiver{track: true}
+	receiver := &foodPollVoteReceiver{options: foodPollTestOptions}
 	timestamp := time.Date(2026, 12, 7, 10, 49, 0, 0, time.UTC)
 	pollInfo := &types.MessageInfo{ID: pollID, MessageSource: types.MessageSource{Chat: chat, Sender: botLID, IsGroup: true}}
 	for _, tc := range []struct {
@@ -93,7 +95,9 @@ func TestFoodPollEncryptedVoteAndWithdrawal(t *testing.T) {
 		want    uint8
 		saved   bool
 	}{
-		{[]string{"Breakfast", "Dinner"}, 5, true},
+		{[]string{"Breakfast", "Dinner"}, 17, true},
+		{[]string{"Morning Tea", "Evening Tea"}, 10, true},
+		{foodPollTestOptions, 31, true},
 		{[]string{"Lunch", "Lunch"}, 0, false},
 		{[]string{"Other"}, 0, false},
 		{nil, 0, true},
@@ -126,12 +130,12 @@ func TestFoodPollEncryptedVoteAndWithdrawal(t *testing.T) {
 
 type foodPollVoteReceiver struct {
 	Receiver
-	track bool
-	vote  *group.FoodPollVote
+	options []string
+	vote    *group.FoodPollVote
 }
 
-func (r *foodPollVoteReceiver) TracksFoodPoll(_ context.Context, _, _ string, _ time.Time) (bool, error) {
-	return r.track, nil
+func (r *foodPollVoteReceiver) TrackedFoodPollOptions(_ context.Context, _, _ string, _ time.Time) ([]string, error) {
+	return r.options, nil
 }
 
 func (r *foodPollVoteReceiver) RecordFoodPollVote(_ context.Context, vote group.FoodPollVote) error {

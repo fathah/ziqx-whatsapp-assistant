@@ -19,7 +19,26 @@ var (
 	ErrFoodPollGroup   = errors.New("no eligible approved ZIQX Crew group")
 )
 
-func FoodPollOptions() []string { return []string{"Breakfast", "Lunch", "Dinner"} }
+func foodPollOptions(includesTea bool) []string {
+	if includesTea {
+		return []string{"Breakfast", "Morning Tea", "Lunch", "Evening Tea", "Dinner"}
+	}
+	return []string{"Breakfast", "Lunch", "Dinner"}
+}
+
+const foodPollTeaColumn = `includes_tea INTEGER NOT NULL DEFAULT 0 CHECK (includes_tea IN (0, 1))`
+
+const foodPollVotesColumns = `(
+    channel TEXT NOT NULL,
+    poll_id TEXT NOT NULL,
+    voter TEXT NOT NULL,
+    meals INTEGER NOT NULL CHECK (meals BETWEEN 0 AND 31),
+    sent_at INTEGER NOT NULL,
+    sender_time INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (channel, poll_id, voter),
+    FOREIGN KEY (channel, poll_id) REFERENCES food_polls(channel, message_id)
+)`
 
 const foodPollSchema = `
 CREATE TABLE IF NOT EXISTS food_poll_group (
@@ -36,20 +55,11 @@ CREATE TABLE IF NOT EXISTS food_polls (
     sent INTEGER NOT NULL DEFAULT 0,
     reminder_id TEXT NOT NULL,
     reminder_finished INTEGER NOT NULL DEFAULT 0,
+    ` + foodPollTeaColumn + `,
     PRIMARY KEY (channel, day),
     UNIQUE (channel, message_id)
 );
-CREATE TABLE IF NOT EXISTS food_poll_votes (
-    channel TEXT NOT NULL,
-    poll_id TEXT NOT NULL,
-    voter TEXT NOT NULL,
-    meals INTEGER NOT NULL CHECK (meals BETWEEN 0 AND 7),
-    sent_at INTEGER NOT NULL,
-    sender_time INTEGER NOT NULL,
-    event_id TEXT NOT NULL,
-    PRIMARY KEY (channel, poll_id, voter),
-    FOREIGN KEY (channel, poll_id) REFERENCES food_polls(channel, message_id)
-);
+CREATE TABLE IF NOT EXISTS food_poll_votes ` + foodPollVotesColumns + `;
 CREATE TABLE IF NOT EXISTS food_poll_results (
     channel TEXT NOT NULL,
     poll_id TEXT NOT NULL,
@@ -61,8 +71,32 @@ CREATE TABLE IF NOT EXISTS food_poll_results (
 );
 `
 
+func migrateFoodPollTea(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var hasTeaColumn bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('food_polls') WHERE name='includes_tea')`).Scan(&hasTeaColumn)
+	if err != nil || hasTeaColumn {
+		return err
+	}
+	// Old polls keep the three options that their stored vote positions refer to.
+	_, err = tx.ExecContext(ctx, `ALTER TABLE food_polls ADD COLUMN `+foodPollTeaColumn+`;
+		ALTER TABLE food_poll_votes RENAME TO food_poll_votes_legacy;
+		CREATE TABLE food_poll_votes `+foodPollVotesColumns+`;
+		INSERT INTO food_poll_votes (channel, poll_id, voter, meals, sent_at, sender_time, event_id)
+		SELECT channel, poll_id, voter, meals, sent_at, sender_time, event_id FROM food_poll_votes_legacy;
+		DROP TABLE food_poll_votes_legacy;`)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type FoodPollTransport interface {
-	SendFoodPoll(ctx context.Context, channel, groupName, id, title string, closes time.Time, secret []byte) error
+	SendFoodPoll(ctx context.Context, channel, groupName, id, title string, closes time.Time, secret []byte, options []string) error
 	FoodPollMembers(ctx context.Context, channel, groupName string) (map[string]string, error)
 	FoodPollSyncPending() bool
 }
@@ -97,21 +131,26 @@ func (s *Service) SendTestFoodPoll(ctx context.Context, transport FoodPollTransp
 	}
 	secret := make([]byte, 32)
 	rand.Read(secret)
-	return transport.SendFoodPoll(ctx, channel, foodPollGroup, s.Sender.NewMessageID(), "TEST — Food poll (practice only)", time.Now().Add(10*time.Minute), secret)
+	return transport.SendFoodPoll(ctx, channel, foodPollGroup, s.Sender.NewMessageID(), "TEST — Food poll (practice only)", time.Now().Add(10*time.Minute), secret, foodPollOptions(true))
 }
 
-func (s *Service) TracksFoodPoll(ctx context.Context, channel, id string, sentAt time.Time) (bool, error) {
-	var tracked bool
-	err := s.DB.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM food_polls p JOIN channels c ON c.jid=p.channel
+func (s *Service) TrackedFoodPollOptions(ctx context.Context, channel, id string, sentAt time.Time) ([]string, error) {
+	var includesTea bool
+	err := s.DB.QueryRowContext(ctx, `SELECT p.includes_tea FROM food_polls p JOIN channels c ON c.jid=p.channel
 		WHERE p.channel=? AND p.message_id=? AND p.opens_at<=? AND p.closes_at>?
-		AND c.approved=1 AND c.present=1 AND c.approved_since<=?)`,
-		channel, id, sentAt.Unix(), sentAt.Unix(), sentAt.Unix()).Scan(&tracked)
-	return tracked, err
+		AND c.approved=1 AND c.present=1 AND c.approved_since<=?`,
+		channel, id, sentAt.Unix(), sentAt.Unix(), sentAt.Unix()).Scan(&includesTea)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return foodPollOptions(includesTea), nil
 }
 
 func (s *Service) RecordFoodPollVote(ctx context.Context, vote FoodPollVote) error {
-	if vote.Voter == "" || vote.EventID == "" || vote.Meals >= 1<<len(FoodPollOptions()) {
+	if vote.Voter == "" || vote.EventID == "" || vote.Meals >= 1<<len(foodPollOptions(true)) {
 		return nil
 	}
 	sentAt := vote.Time.Unix()
@@ -124,10 +163,11 @@ func (s *Service) RecordFoodPollVote(ctx context.Context, vote FoodPollVote) err
 		SELECT p.channel, p.message_id, ?, ?, ?, ?, ? FROM food_polls p JOIN channels c ON c.jid=p.channel
 		WHERE p.channel=? AND p.message_id=? AND p.opens_at<=? AND p.closes_at>?
 		AND c.approved=1 AND c.present=1 AND c.approved_since<=?
+		AND (p.includes_tea=1 OR ? < 8)
 		ON CONFLICT(channel, poll_id, voter) DO UPDATE SET
 			meals=excluded.meals, sent_at=excluded.sent_at, sender_time=excluded.sender_time, event_id=excluded.event_id
 		WHERE (excluded.sent_at, excluded.sender_time, excluded.event_id) > (sent_at, sender_time, event_id)`,
-		vote.Voter, vote.Meals, sentAt, vote.SenderTime, vote.EventID, vote.Channel, vote.PollID, sentAt, sentAt, sentAt)
+		vote.Voter, vote.Meals, sentAt, vote.SenderTime, vote.EventID, vote.Channel, vote.PollID, sentAt, sentAt, sentAt, vote.Meals)
 	if err != nil {
 		return err
 	}
@@ -215,10 +255,10 @@ func (s *Service) FoodPolls(ctx context.Context, transport FoodPollTransport, no
 func (s *Service) sendFoodPollResults(ctx context.Context, transport FoodPollTransport, channel, day string, foodDay, now time.Time) error {
 	var pollID string
 	var messageID, body sql.NullString
-	var sent bool
-	err := s.DB.QueryRowContext(ctx, `SELECT p.message_id, r.message_id, r.body, COALESCE(r.sent,0)
+	var sent, includesTea bool
+	err := s.DB.QueryRowContext(ctx, `SELECT p.message_id, r.message_id, r.body, COALESCE(r.sent,0), p.includes_tea
 		FROM food_polls p LEFT JOIN food_poll_results r ON r.channel=p.channel AND r.poll_id=p.message_id
-		WHERE p.channel=? AND p.day=? AND p.sent=1 AND p.closes_at<=?`, channel, day, now.Unix()).Scan(&pollID, &messageID, &body, &sent)
+		WHERE p.channel=? AND p.day=? AND p.sent=1 AND p.closes_at<=?`, channel, day, now.Unix()).Scan(&pollID, &messageID, &body, &sent, &includesTea)
 	if errors.Is(err, sql.ErrNoRows) || sent {
 		return nil
 	}
@@ -230,7 +270,7 @@ func (s *Service) sendFoodPollResults(ctx context.Context, transport FoodPollTra
 		return err
 	}
 	if !messageID.Valid {
-		body.String, err = s.foodPollResultText(ctx, channel, pollID, foodDay, members)
+		body.String, err = s.foodPollResultText(ctx, channel, pollID, foodDay, members, foodPollOptions(includesTea))
 		if err != nil {
 			return err
 		}
@@ -247,14 +287,13 @@ func (s *Service) sendFoodPollResults(ctx context.Context, transport FoodPollTra
 	return err
 }
 
-func (s *Service) foodPollResultText(ctx context.Context, channel, pollID string, foodDay time.Time, members map[string]string) (string, error) {
+func (s *Service) foodPollResultText(ctx context.Context, channel, pollID string, foodDay time.Time, members map[string]string, options []string) (string, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT voter, meals FROM food_poll_votes WHERE channel=? AND poll_id=?
 		ORDER BY sent_at DESC, sender_time DESC, event_id DESC`, channel, pollID)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
-	options := FoodPollOptions()
 	counts := make([]int, len(options))
 	seen := make(map[string]bool)
 	for rows.Next() {
@@ -297,18 +336,19 @@ func (s *Service) postFoodPoll(ctx context.Context, transport FoodPollTransport,
 	day := opens.Format(time.DateOnly)
 	var id string
 	var secret []byte
-	var sent bool
-	err := s.DB.QueryRowContext(ctx, `SELECT message_id, secret, sent FROM food_polls WHERE channel=? AND day=?`, channel, day).Scan(&id, &secret, &sent)
+	var sent, includesTea bool
+	err := s.DB.QueryRowContext(ctx, `SELECT message_id, secret, sent, includes_tea FROM food_polls WHERE channel=? AND day=?`, channel, day).Scan(&id, &secret, &sent, &includesTea)
 	if errors.Is(err, sql.ErrNoRows) {
 		id, secret = s.Sender.NewMessageID(), make([]byte, 32)
 		rand.Read(secret)
-		_, err = s.DB.ExecContext(ctx, `INSERT INTO food_polls (channel, day, message_id, secret, opens_at, closes_at, reminder_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`, channel, day, id, secret, opens.Unix(), closes.Unix(), s.Sender.NewMessageID())
+		includesTea = true
+		_, err = s.DB.ExecContext(ctx, `INSERT INTO food_polls (channel, day, message_id, secret, opens_at, closes_at, reminder_id, includes_tea)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, channel, day, id, secret, opens.Unix(), closes.Unix(), s.Sender.NewMessageID(), includesTea)
 	}
 	if err != nil || sent {
 		return err
 	}
-	if err := transport.SendFoodPoll(ctx, channel, foodPollGroup, id, title, closes, secret); err != nil {
+	if err := transport.SendFoodPoll(ctx, channel, foodPollGroup, id, title, closes, secret, foodPollOptions(includesTea)); err != nil {
 		return err
 	}
 	_, err = s.DB.ExecContext(ctx, `UPDATE food_polls SET sent=1 WHERE channel=? AND day=?`, channel, day)

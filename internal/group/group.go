@@ -105,6 +105,9 @@ func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	if err == nil && !hasPriority {
 		_, err = db.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN `+taskPriorityColumn)
 	}
+	if err == nil {
+		err = migrateFoodPollTea(ctx, db)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err

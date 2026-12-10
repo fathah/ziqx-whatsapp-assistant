@@ -36,12 +36,12 @@ func (a *Adapter) foodPollGroup(ctx context.Context, channel, name string) (*wha
 	return client, info, nil
 }
 
-func (a *Adapter) SendFoodPoll(ctx context.Context, channel, name, id, title string, closes time.Time, secret []byte) error {
+func (a *Adapter) SendFoodPoll(ctx context.Context, channel, name, id, title string, closes time.Time, secret []byte, labels []string) error {
 	client, info, err := a.foodPollGroup(ctx, channel, name)
 	if err != nil {
 		return err
 	}
-	_, err = client.SendMessage(ctx, info.JID, foodPollMessage(title, closes, secret), whatsmeow.SendRequestExtra{
+	_, err = client.SendMessage(ctx, info.JID, foodPollMessage(title, closes, secret, labels), whatsmeow.SendRequestExtra{
 		ID: id, Timeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -50,8 +50,7 @@ func (a *Adapter) SendFoodPoll(ctx context.Context, channel, name, id, title str
 	return nil
 }
 
-func foodPollMessage(title string, closes time.Time, secret []byte) *waE2E.Message {
-	labels := group.FoodPollOptions()
+func foodPollMessage(title string, closes time.Time, secret []byte, labels []string) *waE2E.Message {
 	options := make([]*waE2E.PollCreationMessage_Option, len(labels))
 	for i, label := range labels {
 		options[i] = &waE2E.PollCreationMessage_Option{OptionName: proto.String(label)}
@@ -103,8 +102,8 @@ func (a *Adapter) receiveFoodPollVote(ctx context.Context, client *whatsmeow.Cli
 		return nil
 	}
 	channel, pollID := info.Chat.String(), key.GetID()
-	tracked, err := receiver.TracksFoodPoll(ctx, channel, pollID, info.Timestamp)
-	if err != nil || !tracked {
+	options, err := receiver.TrackedFoodPollOptions(ctx, channel, pollID, info.Timestamp)
+	if err != nil || len(options) == 0 {
 		return err
 	}
 	vote, err := client.DecryptPollVote(ctx, event)
@@ -112,7 +111,7 @@ func (a *Adapter) receiveFoodPollVote(ctx context.Context, client *whatsmeow.Cli
 		a.log.Debug("could not decrypt a tracked food poll vote")
 		return nil
 	}
-	meals, ok := foodPollSelections(vote.GetSelectedOptions())
+	meals, ok := foodPollSelections(vote.GetSelectedOptions(), options)
 	if !ok {
 		return nil
 	}
@@ -134,8 +133,8 @@ func (a *Adapter) receiveFoodPollVote(ctx context.Context, client *whatsmeow.Cli
 	})
 }
 
-func foodPollSelections(hashes [][]byte) (uint8, bool) {
-	options := whatsmeow.HashPollOptions(group.FoodPollOptions())
+func foodPollSelections(hashes [][]byte, labels []string) (uint8, bool) {
+	options := whatsmeow.HashPollOptions(labels)
 	var meals uint8
 	for _, hash := range hashes {
 		index := slices.IndexFunc(options, func(option []byte) bool {
