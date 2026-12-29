@@ -48,7 +48,11 @@ type Adapter struct {
 }
 
 func New(path, wakeWord string, log *slog.Logger) *Adapter {
-	pattern := `(?i)(^|[^\pL\pN_@-])` + regexp.QuoteMeta(wakeWord) + `([^\pL\pN_@-]|$)`
+	token := regexp.QuoteMeta(wakeWord)
+	if name, ok := strings.CutPrefix(token, "@"); ok {
+		token = `@[ \t]*` + name
+	}
+	pattern := `(?i)(^|[^\pL\pN_@-])` + token + `([^\pL\pN_@-]|$)`
 	return &Adapter{path: path, log: log, wakeWord: regexp.MustCompile(pattern), state: "Starting", request: make(chan struct{}, 1)}
 }
 
@@ -113,18 +117,25 @@ func (a *Adapter) LookupAlternateJID(ctx context.Context, address string) string
 }
 
 func (a *Adapter) Send(ctx context.Context, channel, id, text string, mentions []string) error {
+	return a.send(ctx, channel, id, text, mentions, nil)
+}
+
+func (a *Adapter) SendReply(ctx context.Context, channel, id, text string, original group.Message, mentions ...string) error {
+	quote := &waE2E.ContextInfo{
+		StanzaID: proto.String(original.ID), Participant: proto.String(original.Sender),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String(original.Original)},
+	}
+	return a.send(ctx, channel, id, text, mentions, quote)
+}
+
+func (a *Adapter) send(ctx context.Context, channel, id, text string, mentions []string, quote *waE2E.ContextInfo) error {
 	jid, err := types.ParseJID(channel)
 	if err != nil || jid.Server != types.GroupServer && !mentionable(jid) {
 		return errors.New("invalid WhatsApp chat recipient")
 	}
-	client := a.client.Load()
-	if client == nil || !client.IsLoggedIn() || !client.IsConnected() {
-		return errors.New("group WhatsApp connection is offline")
-	}
-	message := &waE2E.Message{Conversation: proto.String(text)}
 	if len(mentions) != 0 {
 		if jid.Server != types.GroupServer {
-			return errors.New("reminder mentions require a group")
+			return errors.New("mentions require a group")
 		}
 		var tags []string
 		for _, mention := range mentions {
@@ -134,12 +145,25 @@ func (a *Adapter) Send(ctx context.Context, channel, id, text string, mentions [
 			}
 			tags = append(tags, "@"+jid.User)
 		}
-		message = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text:        proto.String(strings.Join(tags, " ") + " " + text),
-			ContextInfo: &waE2E.ContextInfo{MentionedJID: mentions},
-		}}
+		if quote == nil {
+			quote = &waE2E.ContextInfo{}
+		}
+		quote.MentionedJID = mentions
+		text = strings.Join(tags, " ") + " " + text
 	}
-	_, err = client.SendMessage(ctx, jid, message, whatsmeow.SendRequestExtra{ID: id, Timeout: 10 * time.Second})
+	message := &waE2E.Message{Conversation: proto.String(text)}
+	if quote != nil {
+		message = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: quote}}
+	}
+	return a.sendMessage(ctx, jid, id, message)
+}
+
+func (a *Adapter) sendMessage(ctx context.Context, jid types.JID, id string, message *waE2E.Message) error {
+	client := a.client.Load()
+	if client == nil || !client.IsLoggedIn() || !client.IsConnected() {
+		return errors.New("group WhatsApp connection is offline")
+	}
+	_, err := client.SendMessage(ctx, jid, message, whatsmeow.SendRequestExtra{ID: id, Timeout: 10 * time.Second})
 	if err != nil {
 		return errors.New("WhatsApp did not confirm the chat message")
 	}
@@ -251,7 +275,10 @@ func (a *Adapter) runStore(ctx context.Context, receiver Receiver, authCallback 
 				}
 				message, ok := a.inbound(e, ownPhone, currentLID)
 				if !ok {
-					return true
+					message, ok = privateHistoryMessage(e)
+					if !ok {
+						return true
+					}
 				}
 				if err := receiver.Enqueue(ctx, message); err != nil {
 					a.log.Warn("group command could not be saved", "error", err)
@@ -381,20 +408,24 @@ var numericMention = regexp.MustCompile(`@[0-9]+\b`)
 func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (group.Message, bool) {
 	info := event.Info
 	personal := !info.IsGroup
-	if info.IsFromMe || event.IsEdit || personal && (!mentionable(info.Chat) || !mentionable(info.Sender) || info.Chat.ToNonAD() != info.Sender.ToNonAD()) ||
+	if info.IsFromMe || event.IsEdit || personal && (privateViewOnce(event) || !mentionable(info.Chat) || !mentionable(info.Sender) || info.Chat.ToNonAD() != info.Sender.ToNonAD()) ||
 		!personal && (info.Chat.Server != types.GroupServer || !mentionable(info.Sender)) {
 		return group.Message{}, false
 	}
-	extended := event.Message.GetExtendedTextMessage()
+	quote := event.Message.GetExtendedTextMessage().GetContextInfo()
 	original := textBody(event.Message)
-	if strings.TrimSpace(original) == "" || personal && isAuthCode(original) {
+	var attachment []byte
+	if personal && original == "" {
+		quote, original, attachment = clientAttachment(event)
+	}
+	if strings.TrimSpace(original) == "" && len(attachment) == 0 || personal && isAuthCode(strings.TrimSpace(original)) {
 		return group.Message{}, false
 	}
 	// Only native WhatsApp tags may become actionable member markers.
 	body, called := replaceMention(typedMentionMarker.ReplaceAllString(original, "a group member"), a.wakeWord, "")
 	var mentions []string
 	seen := make(map[string]bool)
-	for _, raw := range extended.GetContextInfo().GetMentionedJID() {
+	for _, raw := range quote.GetMentionedJID() {
 		jid, err := types.ParseJID(raw)
 		if err != nil || !mentionable(jid) {
 			continue
@@ -415,7 +446,6 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	}
 	sender := info.Sender.ToNonAD()
 	chat := info.Chat.ToNonAD()
-	quote := extended.GetContextInfo()
 	remote := quote.GetRemoteJID()
 	if personal {
 		preferred := info.SenderAlt.ToNonAD()
@@ -427,6 +457,9 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 		}
 		sender = chat
 		mentions = nil
+		if remote == preferred.String() && mentionable(preferred) {
+			remote = chat.String()
+		}
 	}
 	body = strings.TrimRight(strings.TrimLeft(strings.TrimSpace(body), " ,.!?:;"), " ,.!:;")
 	var replyTo, botQuote string
@@ -452,8 +485,17 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	if !personal {
 		quotedMessages = groupReplyChain(quote, chat.String(), ownPhone, ownLID)
 	}
-	if !called && replyTo == "" && len(quotedMessages) == 0 {
-		return group.Message{}, false
+	if replyTo == "" {
+		// Only genuinely unquoted private messages can use a recent client
+		// conversation. Never reinterpret an invalid or foreign quote that way.
+		if personal && !called {
+			if quote.GetStanzaID() != "" || quote.GetQuotedMessage() != nil || remote != "" || quote.GetParticipant() != "" ||
+				strings.HasPrefix(strings.TrimSpace(original), "/") {
+				return group.Message{}, false
+			}
+		} else if len(attachment) > 0 || !called && len(quotedMessages) == 0 {
+			return group.Message{}, false
+		}
 	}
 	if !called && !personal && isAuthCode(strings.TrimSpace(original)) {
 		return group.Message{}, false
@@ -466,7 +508,8 @@ func (a *Adapter) inbound(event *events.Message, ownPhone, ownLID types.JID) (gr
 	return group.Message{
 		Channel: chat.String(), Sender: sender.String(), ID: info.ID, Time: info.Timestamp,
 		Original: original, Body: body, QuotedTask: quotedTask, ReplyTo: replyTo, BotQuote: botQuote,
-		SenderAlt: senderAlt, QuotedMessages: quotedMessages, Mentions: mentions, Personal: personal, RequireBotReply: !called,
+		SenderAlt: senderAlt, QuotedMessages: quotedMessages, Mentions: mentions, Personal: personal, RequireBotReply: !called, ClientAttachment: attachment,
+		ClientMedia: clientMediaLabel(event.Message),
 	}, true
 }
 

@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+const personRoleColumn = `role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin'))`
+const personRoleUpdatedColumn = `role_updated_at INTEGER NOT NULL DEFAULT 0`
 
 const peopleSchema = `
 CREATE TABLE IF NOT EXISTS people (
@@ -17,6 +21,8 @@ CREATE TABLE IF NOT EXISTS people (
     phone_jid TEXT UNIQUE,
     name TEXT NOT NULL DEFAULT '',
     named_at INTEGER NOT NULL DEFAULT 0,
+    ` + personRoleColumn + `,
+    ` + personRoleUpdatedColumn + `,
     knowledge TEXT NOT NULL DEFAULT '',
     knowledge_updated_at INTEGER NOT NULL DEFAULT 0
 );
@@ -34,9 +40,29 @@ INSERT OR IGNORE INTO people (jid)
 INSERT OR IGNORE INTO settings (name, value) VALUES ('people_backfilled', 1);
 `
 
+func migratePersonRoles(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var hasRole bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('people') WHERE name='role')`).Scan(&hasRole)
+	if err != nil || hasRole {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `ALTER TABLE people ADD COLUMN `+personRoleColumn+`;
+		ALTER TABLE people ADD COLUMN `+personRoleUpdatedColumn)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 var (
 	ErrUnknownPerson = errors.New("Person was not found.")
 	ErrInvalidName   = errors.New("Enter a name of up to 64 characters on one line.")
+	ErrInvalidRole   = errors.New("Choose Admin or Normal user.")
 	setNamePattern   = regexp.MustCompile(`(?is)^(?:please[ \t]+)?(?:` +
 		`call[ \t]+me[ \t]+as|` +
 		`(?:update|change|set)[ \t]+my[ \t]+(?:(?:preferred[ \t]+)?name[ \t]+(?:to|as)|as)` +
@@ -44,7 +70,7 @@ var (
 )
 
 type Person struct {
-	JID, PhoneJID, Name string
+	JID, PhoneJID, Name, Role string
 }
 
 func personJID(jid string) string {
@@ -79,21 +105,23 @@ func (s *Service) observePerson(ctx context.Context, tx *sql.Tx, rawJID, rawAlt 
 		return err
 	}
 
-	// A phone-only record may predate WhatsApp's mapping. Move its latest name to the LID.
+	// A phone-only record may predate WhatsApp's mapping. Keep the latest edit of each field.
 	_, err := tx.ExecContext(ctx, `UPDATE people SET phone_jid=NULL WHERE phone_jid=? AND jid<>?`, phone, lid)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO people (jid, phone_jid, name, named_at, knowledge, knowledge_updated_at)
-		VALUES (?, ?, COALESCE((SELECT name FROM people WHERE jid=?), ''),
-			COALESCE((SELECT named_at FROM people WHERE jid=?), 0),
-			COALESCE((SELECT knowledge FROM people WHERE jid=?), ''),
-			COALESCE((SELECT knowledge_updated_at FROM people WHERE jid=?), 0))
+	_, err = tx.ExecContext(ctx, `INSERT INTO people (jid, phone_jid, name, named_at, role, role_updated_at, knowledge, knowledge_updated_at)
+		SELECT mapping.lid, mapping.phone, COALESCE(p.name, ''), COALESCE(p.named_at, 0),
+			COALESCE(p.role, 'user'), COALESCE(p.role_updated_at, 0),
+			COALESCE(p.knowledge, ''), COALESCE(p.knowledge_updated_at, 0)
+		FROM (SELECT ? AS lid, ? AS phone) AS mapping LEFT JOIN people p ON p.jid=mapping.phone
 		ON CONFLICT(jid) DO UPDATE SET phone_jid=excluded.phone_jid,
 			name=CASE WHEN excluded.named_at>people.named_at THEN excluded.name ELSE people.name END,
 			named_at=MAX(people.named_at, excluded.named_at),
+			role=CASE WHEN excluded.role_updated_at>people.role_updated_at THEN excluded.role ELSE people.role END,
+			role_updated_at=MAX(people.role_updated_at, excluded.role_updated_at),
 			knowledge=CASE WHEN excluded.knowledge_updated_at>people.knowledge_updated_at THEN excluded.knowledge ELSE people.knowledge END,
-			knowledge_updated_at=MAX(people.knowledge_updated_at, excluded.knowledge_updated_at)`, lid, phone, phone, phone, phone, phone)
+			knowledge_updated_at=MAX(people.knowledge_updated_at, excluded.knowledge_updated_at)`, lid, phone)
 	if err != nil {
 		return err
 	}
@@ -102,7 +130,7 @@ func (s *Service) observePerson(ctx context.Context, tx *sql.Tx, rawJID, rawAlt 
 }
 
 func (s *Service) People(ctx context.Context) ([]Person, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT jid, COALESCE(phone_jid,''), name FROM people
+	rows, err := s.DB.QueryContext(ctx, `SELECT jid, COALESCE(phone_jid,''), name, role FROM people
 		ORDER BY name='', name COLLATE NOCASE, jid`)
 	if err != nil {
 		return nil, err
@@ -111,7 +139,7 @@ func (s *Service) People(ctx context.Context) ([]Person, error) {
 	var people []Person
 	for rows.Next() {
 		var person Person
-		if err := rows.Scan(&person.JID, &person.PhoneJID, &person.Name); err != nil {
+		if err := rows.Scan(&person.JID, &person.PhoneJID, &person.Name, &person.Role); err != nil {
 			return nil, err
 		}
 		people = append(people, person)
@@ -130,14 +158,26 @@ func cleanName(name string) (string, error) {
 	return name, nil
 }
 
-func (s *Service) SetPersonName(ctx context.Context, jid, name string, now int64) error {
-	name, err := cleanName(name)
-	if err != nil {
-		return err
+// UpdatePerson saves the supplied fields together. A nil field leaves its value unchanged.
+func (s *Service) UpdatePerson(ctx context.Context, jid string, name, role *string) error {
+	if name != nil {
+		cleaned, err := cleanName(*name)
+		if err != nil {
+			return err
+		}
+		name = &cleaned
 	}
+	if role != nil && *role != "user" && *role != "admin" {
+		return ErrInvalidRole
+	}
+	s.sends.Lock()
+	defer s.sends.Unlock()
 	jid = personJID(jid)
-	result, err := s.DB.ExecContext(ctx, `UPDATE people SET name=?, named_at=MAX(named_at, ?) WHERE jid=? OR phone_jid=?`,
-		name, now, jid, jid)
+	now := time.Now()
+	result, err := s.DB.ExecContext(ctx, `UPDATE people SET
+		name=COALESCE(?1, name), named_at=CASE WHEN name<>?1 THEN MAX(named_at, ?2) ELSE named_at END,
+		role=COALESCE(?3, role), role_updated_at=CASE WHEN role<>?3 THEN ?4 ELSE role_updated_at END
+		WHERE jid=?5 OR phone_jid=?5`, name, now.Unix(), role, now.UnixNano(), jid)
 	if err != nil {
 		return err
 	}
@@ -173,11 +213,18 @@ func IsNameRequest(body string) bool {
 	return set || asksName(body)
 }
 
-type personNameQuery interface {
+type personQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func personName(ctx context.Context, db personNameQuery, jid string) (string, error) {
+func isAdmin(ctx context.Context, db personQuery, sender string) (bool, error) {
+	jid := personJID(sender)
+	var admin bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM people WHERE (jid=? OR phone_jid=?) AND role='admin')`, jid, jid).Scan(&admin)
+	return admin, err
+}
+
+func personName(ctx context.Context, db personQuery, jid string) (string, error) {
 	var name string
 	jid = personJID(jid)
 	err := db.QueryRowContext(ctx, `SELECT name FROM people WHERE jid=? OR phone_jid=?`, jid, jid).Scan(&name)
@@ -210,7 +257,7 @@ func (s *Service) replyToNameRequest(ctx context.Context, tx *sql.Tx, sender, na
 	return "I don’t have a name saved for you yet. Try “call me as Fathah”.", err
 }
 
-func savedAudience(ctx context.Context, db personNameQuery, assignees []string) (string, error) {
+func savedAudience(ctx context.Context, db personQuery, assignees []string) (string, error) {
 	var names []string
 	unnamed := 0
 	for _, jid := range assignees {

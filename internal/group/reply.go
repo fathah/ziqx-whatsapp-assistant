@@ -59,7 +59,7 @@ type ReplyContext struct {
 	MeetingID, MeetingStartsAt             int64
 	MeetingNeedsTime                       bool
 	Chain                                  []ReplyTurn
-	sourceSeq                              int64
+	sourceSeq, forwardSeq                  int64
 }
 
 type ScheduleResolution struct {
@@ -148,7 +148,7 @@ func resolveBotReply(ctx context.Context, tx *sql.Tx, m Message) (ReplyContext, 
 	// Only assistant inbox replies can provide context in private chats. Verification replies live separately.
 	err := tx.QueryRowContext(ctx, `SELECT substr(answer_text,1,2000),
 		CASE WHEN sender IN (?,?) THEN substr(context_text,1,500) ELSE '' END, received_at,
-		CASE WHEN sender IN (?,?) THEN seq ELSE 0 END
+		CASE WHEN sender IN (?,?) OR EXISTS (SELECT 1 FROM client_drafts WHERE inbox_seq=inbox.seq) THEN seq ELSE 0 END
 		FROM inbox WHERE channel=? AND reply_id=? AND answer_text IS NOT NULL`,
 		m.Sender, m.SenderAlt, m.Sender, m.SenderAlt, m.Channel, m.ReplyTo).Scan(&reply.BotMessage, &reply.EarlierRequest, &reply.EarlierRequestAt, &reply.sourceSeq)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -156,6 +156,14 @@ func resolveBotReply(ctx context.Context, tx *sql.Tx, m Message) (ReplyContext, 
 	}
 	if m.Personal {
 		return reply, nil
+	}
+	// A forwarded client message (including a captionless attachment) is
+	// a request for a fresh draft, never a confirmation of the earlier one.
+	err = tx.QueryRowContext(ctx, `SELECT r.draft_seq FROM client_replies r JOIN inbox i ON i.seq=r.draft_seq
+		WHERE i.channel=? AND ((r.reply_id=? AND r.text IS NULL) OR (r.attachment_id=? AND r.retry_at IS NULL))`,
+		m.Channel, m.ReplyTo, m.ReplyTo).Scan(&reply.forwardSeq)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return reply, err
 	}
 	err = tx.QueryRowContext(ctx, `SELECT meeting_id, needs_time, text FROM meeting_messages
 		WHERE channel=? AND message_id=?`, m.Channel, m.ReplyTo).

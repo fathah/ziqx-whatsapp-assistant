@@ -73,10 +73,10 @@ type Service struct {
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.home)
-	for _, path := range []string{"/tasks", "/reminders", "/people", "/memory", "/knowledge", "/prompts"} {
+	for _, path := range []string{"/tasks", "/reminders", "/people", "/clients", "/memory", "/knowledge", "/prompts"} {
 		mux.HandleFunc("GET "+path, s.guard(s.manage))
 	}
-	for _, path := range []string{"/people", "/memory", "/knowledge", "/prompts"} {
+	for _, path := range []string{"/people", "/clients", "/memory", "/knowledge", "/prompts"} {
 		mux.HandleFunc("POST "+path, s.guard(s.saveManagement))
 	}
 	mux.HandleFunc("POST /login", s.login)
@@ -180,6 +180,8 @@ func (s *Service) guard(next func(http.ResponseWriter, *http.Request, session)) 
 		if r.Method == http.MethodPost {
 			limit := int64(4096)
 			switch r.URL.Path {
+			case "/clients":
+				limit = 16384
 			case "/memory":
 				limit += 3 * group.MaxMemoryBytes
 			case "/knowledge":

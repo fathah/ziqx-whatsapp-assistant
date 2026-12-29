@@ -34,6 +34,14 @@ func (f *fakeSender) Send(_ context.Context, chat, id, text string, mentions []s
 	return nil
 }
 
+func (f *fakeSender) SendReply(ctx context.Context, chat, id, text string, original Message, mentions ...string) error {
+	return f.Send(ctx, chat, id, text, mentions)
+}
+
+func (f *fakeSender) SendAttachment(ctx context.Context, chat, id string, attachment []byte) error {
+	return f.Send(ctx, chat, id, string(attachment), nil)
+}
+
 type fakeAI struct {
 	sentHistory [][]string
 }

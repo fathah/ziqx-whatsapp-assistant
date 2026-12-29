@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,14 @@ type dashboardData struct {
 	Tasks                                         []group.Task
 	Reminders                                     []group.Reminder
 	MeetingReminders                              []group.MeetingReminder
+	ClientReminders                               []group.ClientReminder
 	People                                        []group.Person
+	Clients                                       []group.Client
+	Client                                        group.Client
+	ClientEditor                                  bool
+	ClientView, ClientManual                      bool
+	ClientHistory                                 []group.ClientHistoryEntry
+	ClientAction, ClientOlder, ClientLatest       string
 	Jobs                                          []job
 	Names                                         map[string]string
 	MemoryChats                                   []group.MemoryChat
@@ -73,10 +81,16 @@ func (s *Service) managementPage(w http.ResponseWriter, r *http.Request, sess se
 			if err == nil {
 				data.MeetingReminders, err = s.Group.MeetingReminders(ctx)
 			}
+			if err == nil {
+				data.ClientReminders, err = s.Group.ClientReminders(ctx)
+			}
 		}
 	case "/people":
 		data.Title = "People"
 		data.People, err = s.Group.People(ctx)
+	case "/clients":
+		data.Title = "Clients"
+		err = s.loadClients(r, &data)
 	case "/memory":
 		data.Title = "Memory"
 		err = s.loadMemory(r, &data)
@@ -120,6 +134,82 @@ func (s *Service) managementPage(w http.ResponseWriter, r *http.Request, sess se
 		status = http.StatusBadRequest
 	}
 	s.render(w, status, "dashboard.html", data)
+}
+
+func clientForm(r *http.Request) (group.Client, error) {
+	form := r.PostForm
+	c := group.Client{Name: form.Get("name"), Company: form.Get("company"), WhatsApp: form.Get("whatsapp"),
+		Website: form.Get("website"), Project: form.Get("project")}
+	if q := r.URL.Query(); q.Has("edit") {
+		id, err := strconv.ParseInt(q.Get("edit"), 10, 64)
+		if err != nil || id <= 0 {
+			return group.Client{}, group.ErrUnknownClient
+		}
+		c.ID = id
+	}
+	return c, nil
+}
+
+func (s *Service) loadClients(r *http.Request, data *dashboardData) error {
+	clients, err := s.Group.Clients(r.Context())
+	if err != nil {
+		return err
+	}
+	data.Clients = clients
+	if q := r.URL.Query(); q.Has("view") {
+		id, err := strconv.ParseInt(q.Get("view"), 10, 64)
+		i := slices.IndexFunc(clients, func(c group.Client) bool { return c.ID == id })
+		if err != nil || i < 0 {
+			return group.ErrUnknownClient
+		}
+		data.Client = clients[i]
+		data.ClientView = true
+		data.ClientManual = q.Get("manual") == "1"
+		before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+		entries, err := s.Group.ClientHistory(r.Context(), id, max(before, 0), data.ClientManual)
+		if err != nil {
+			return err
+		}
+		data.ClientHistory = entries[:min(len(entries), group.ClientHistoryPageSize)]
+		query := clientViewQuery(q)
+		data.ClientAction = "/clients?" + query.Encode()
+		if before > 0 {
+			query.Del("before")
+			data.ClientLatest = "/clients?" + query.Encode()
+		}
+		if len(entries) > group.ClientHistoryPageSize {
+			query.Set("before", strconv.FormatInt(entries[group.ClientHistoryPageSize-1].ID, 10))
+			data.ClientOlder = "/clients?" + query.Encode()
+		}
+		return nil
+	}
+	c, err := clientForm(r)
+	if err != nil {
+		return err
+	}
+	if c.ID != 0 {
+		i := slices.IndexFunc(clients, func(existing group.Client) bool { return existing.ID == c.ID })
+		if i == -1 {
+			return group.ErrUnknownClient
+		}
+		if r.Method == http.MethodGet {
+			c = clients[i]
+		}
+	}
+	data.Client = c
+	data.ClientEditor = c.ID != 0 || r.URL.Query().Has("new") || r.Method == http.MethodPost
+	return nil
+}
+
+func clientViewQuery(q url.Values) url.Values {
+	values := url.Values{"view": {q.Get("view")}}
+	if q.Get("manual") == "1" {
+		values.Set("manual", "1")
+	}
+	if before, err := strconv.ParseInt(q.Get("before"), 10, 64); err == nil && before > 0 {
+		values.Set("before", q.Get("before"))
+	}
+	return values
 }
 
 func memoryQuery(filter group.MemoryFilter) url.Values {
@@ -192,10 +282,19 @@ func (s *Service) loadMemory(r *http.Request, data *dashboardData) error {
 }
 
 func invalidManagementInput(err error) bool {
-	return errors.Is(err, group.ErrUnknownPerson) || errors.Is(err, group.ErrInvalidName) ||
+	return errors.Is(err, group.ErrUnknownPerson) || errors.Is(err, group.ErrInvalidName) || errors.Is(err, group.ErrInvalidRole) ||
 		errors.Is(err, group.ErrUnknownMemory) || errors.Is(err, group.ErrInvalidMemory) ||
 		errors.Is(err, group.ErrUnknownGroup) || errors.Is(err, group.ErrInvalidKnowledge) ||
-		errors.Is(err, ai.ErrInvalidPrompt)
+		errors.Is(err, ai.ErrInvalidPrompt) || group.IsClientInputError(err)
+}
+
+// Editing a name in a stale tab must not undo a role change, or vice versa.
+func changedPersonField(form url.Values, key string) *string {
+	original := "original_" + key
+	if !form.Has(key) || form.Has(original) && form.Get(key) == form.Get(original) {
+		return nil
+	}
+	return new(form.Get(key))
 }
 
 func (s *Service) saveManagement(w http.ResponseWriter, r *http.Request, sess session) {
@@ -204,7 +303,25 @@ func (s *Service) saveManagement(w http.ResponseWriter, r *http.Request, sess se
 	var err error
 	switch r.URL.Path {
 	case "/people":
-		err = s.Group.SetPersonName(ctx, form.Get("person"), form.Get("name"), time.Now().Unix())
+		err = s.Group.UpdatePerson(ctx, form.Get("person"), changedPersonField(form, "name"), changedPersonField(form, "role"))
+	case "/clients":
+		if q := r.URL.Query(); q.Has("view") {
+			id, _ := strconv.ParseInt(q.Get("view"), 10, 64)
+			entry, _ := strconv.ParseInt(form.Get("entry"), 10, 64)
+			action := form.Get("action")
+			if id <= 0 || entry <= 0 || (action != "handled" && action != "reopen") {
+				err = group.ErrUnknownClientReply
+				break
+			}
+			err = s.Group.SetClientReplyHandled(ctx, id, entry, action == "handled")
+			query = clientViewQuery(q)
+			break
+		}
+		var client group.Client
+		client, err = clientForm(r)
+		if err == nil {
+			err = s.Group.SaveClient(ctx, client)
+		}
 	case "/memory":
 		id, _ := strconv.ParseInt(r.URL.Query().Get("edit"), 10, 64)
 		err = s.Group.SetMemoryEntry(ctx, id, form.Get("text"))

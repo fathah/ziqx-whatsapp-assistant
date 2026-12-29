@@ -46,6 +46,8 @@ var defaultPrompts = []Prompt{
 	{"jev.owner", "Jev · Task owner", jevOwnerInstructions},
 	{"jev.task_name", "Jev · Task name", jevTaskNameInstructions},
 	{"text.group_answer", "Text AI · Conversation", groupAnswerInstructions},
+	{"text.client_message", "Text AI · Client message draft", clientMessageInstructions},
+	{"text.client_reply", "Text AI · Client reply draft", clientReplyInstructions},
 	{"text.task_fields", "Text AI · Task and schedule details", taskFieldInstructions},
 }
 

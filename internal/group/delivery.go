@@ -116,22 +116,36 @@ func (s *Service) sendReply(ctx context.Context) (bool, error) {
 	var seq int64
 	var attempts int
 	var channel, reply, messageID string
+	var original Message
+	var draft bool
 	now := time.Now().Unix()
-	err := s.DB.QueryRowContext(ctx, `SELECT seq, channel, reply, reply_id, attempts FROM inbox
+	err := s.DB.QueryRowContext(ctx, `SELECT seq, channel, reply, reply_id, attempts, message_id, sender, memory,
+		EXISTS (SELECT 1 FROM client_drafts WHERE inbox_seq=inbox.seq) FROM inbox
 		WHERE reply IS NOT NULL AND retry_at<=? AND (SELECT value FROM settings WHERE name='paused')=0
 		AND channel IN (SELECT jid FROM channels WHERE approved=1 AND present=1)
-		ORDER BY retry_at, seq LIMIT 1`, now).Scan(&seq, &channel, &reply, &messageID, &attempts)
+		ORDER BY retry_at, seq LIMIT 1`, now).Scan(&seq, &channel, &reply, &messageID, &attempts,
+		&original.ID, &original.Sender, &original.Original, &draft)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	sent := s.deliver(ctx, channel, messageID, reply, nil)
+	var sent bool
+	if draft {
+		replyCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		sent = s.Sender.SendReply(replyCtx, channel, messageID, reply, original) == nil
+	} else {
+		sent = s.deliver(ctx, channel, messageID, reply, nil)
+	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
 	if sent {
+		if personJID(channel) != "" {
+			return true, s.finishPrivateReply(ctx, seq, channel, messageID, reply)
+		}
 		_, err = s.DB.ExecContext(ctx, `UPDATE inbox SET reply=NULL, retry_at=NULL WHERE seq=?`, seq)
 	} else {
 		_, err = s.DB.ExecContext(ctx, `UPDATE inbox SET attempts=attempts+1, retry_at=? WHERE seq=?`, nextAttempt(attempts), seq)

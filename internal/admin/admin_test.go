@@ -89,7 +89,7 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 	if strings.Contains(page.Body.String(), "Open tasks") || strings.Contains(page.Body.String(), "Task and standalone reminders") {
 		t.Fatal("home still includes the task or reminder lists")
 	}
-	for path, title := range map[string]string{"/tasks": "Tasks", "/reminders": "Reminders", "/people": "People",
+	for path, title := range map[string]string{"/tasks": "Tasks", "/reminders": "Reminders", "/people": "People", "/clients": "Clients",
 		"/memory": "Memory", "/knowledge": "Knowledge base", "/prompts": "AI prompts"} {
 		view := request("GET", path, nil, cookie)
 		if view.Code != http.StatusOK || !strings.Contains(view.Body.String(), "<h1>"+title+"</h1>") ||
@@ -102,7 +102,11 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 		Body: "remember original", Original: "remember original", Time: time.Now(), Personal: true}); err != nil {
 		t.Fatal(err)
 	}
+	if body := request("GET", "/people", nil, cookie).Body.String(); !strings.Contains(body, `value="user" selected>Normal user</option>`) {
+		t.Fatalf("new contact did not default to Normal user: %s", body)
+	}
 	changes := []struct{ path, key, value, check string }{
+		{"/people", "role", "admin", `value="admin" selected>Admin</option>`},
 		{"/people", "name", "Boss", `value="Boss"`},
 		{"/memory?edit=1", "text", "corrected memory", "corrected memory"},
 		{"/knowledge?scope=contact%3A222%40lid", "notes", "contact reference", "contact reference"},
@@ -123,6 +127,112 @@ func TestAdminPasswordSessionAndSettings(t *testing.T) {
 			t.Fatalf("updated %s: %d %s", change.path, result.Code, result.Body)
 		}
 	}
+	personForm := url.Values{"csrf": {match[1]}, "person": {person}, "name": {"New name"}, "role": {"owner"}}
+	if res := request("POST", "/people", personForm, cookie); res.Code != http.StatusBadRequest ||
+		!strings.Contains(res.Body.String(), group.ErrInvalidRole.Error()) || !strings.Contains(res.Body.String(), `value="Boss"`) ||
+		!strings.Contains(res.Body.String(), `value="admin" selected`) {
+		t.Fatalf("invalid role should leave both fields unchanged: %d %s", res.Code, res.Body)
+	}
+	personForm.Set("role", "user")
+	if res := request("POST", "/people", personForm, cookie); res.Code != http.StatusSeeOther {
+		t.Fatalf("save name and role: %d %s", res.Code, res.Body)
+	}
+	if people, err := s.Group.People(t.Context()); err != nil || len(people) != 1 || people[0].Name != "New name" || people[0].Role != "user" {
+		t.Fatalf("saved name and role: %+v (%v)", people, err)
+	}
+	personForm.Set("original_role", "admin")
+	personForm.Set("role", "admin")
+	personForm.Set("name", "Renamed")
+	if res := request("POST", "/people", personForm, cookie); res.Code != http.StatusSeeOther {
+		t.Fatalf("save name from an older page: %d %s", res.Code, res.Body)
+	}
+	if people, err := s.Group.People(t.Context()); err != nil || len(people) != 1 || people[0].Name != "Renamed" || people[0].Role != "user" {
+		t.Fatalf("name edit restored a revoked role: %+v (%v)", people, err)
+	}
+	t.Run("client management", func(t *testing.T) {
+		if res := request("GET", "/clients", nil, nil); res.Code != http.StatusUnauthorized {
+			t.Fatalf("clients visible before login: %d", res.Code)
+		}
+		if res := request("GET", "/clients?new=1", nil, cookie); !strings.Contains(res.Body.String(), `name="whatsapp"`) {
+			t.Fatalf("missing add form: %s", res.Body)
+		}
+		fields := url.Values{"name": {"Asha"}, "company": {"ABC LLP"}, "whatsapp": {"987654321"}, "website": {"example.com"}, "project": {"Store"}}
+		if res := request("POST", "/clients", fields, cookie); res.Code != http.StatusForbidden {
+			t.Fatalf("client save without CSRF: %d", res.Code)
+		}
+		fields.Set("csrf", match[1])
+		if res := request("POST", "/clients", fields, cookie); res.Code != http.StatusSeeOther {
+			t.Fatalf("client save failed: %d %s", res.Code, res.Body)
+		}
+		body := request("GET", "/clients", nil, cookie).Body.String()
+		for _, want := range []string{"Asha", "ABC LLP", "91987654321", "Check number", "example.com", "Store", `href="/clients?edit=1"`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("missing %q in clients table: %s", want, body)
+			}
+		}
+		const edit = "/clients?edit=1"
+		if res := request("GET", edit, nil, cookie); !strings.Contains(res.Body.String(), `value="Asha"`) || !strings.Contains(res.Body.String(), `action="/clients?edit=1"`) {
+			t.Fatalf("missing client editor: %s", res.Body)
+		}
+		fields.Set("whatsapp", "invalid")
+		if res := request("POST", edit, fields, cookie); res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `value="invalid"`) {
+			t.Fatalf("invalid form lost input: %d %s", res.Code, res.Body)
+		}
+		fields.Set("whatsapp", "9876543210")
+		if res := request("POST", edit, fields, cookie); res.Code != http.StatusSeeOther {
+			t.Fatalf("edit client: %d %s", res.Code, res.Body)
+		}
+		if clients, err := s.Group.Clients(t.Context()); err != nil || len(clients) != 1 || clients[0].WhatsApp != "+919876543210" {
+			t.Fatalf("client after edit: %+v (%v)", clients, err)
+		}
+		const view = "/clients?view=1"
+		if res := request("GET", view, nil, nil); res.Code != http.StatusUnauthorized {
+			t.Fatalf("public history: %d", res.Code)
+		}
+		if res := request("GET", view, nil, cookie); !strings.Contains(res.Body.String(), "No messages recorded") {
+			t.Fatalf("missing empty history: %s", res.Body)
+		}
+		if res := request("GET", "/clients?view=99", nil, cookie); res.Code != http.StatusBadRequest {
+			t.Fatalf("invalid client: %d", res.Code)
+		}
+		const jid = "919876543210@s.whatsapp.net"
+		m := group.Message{ID: "incoming", Personal: true, Channel: jid, Sender: jid, Time: time.Now(), Original: "Checking <script>now</script>", RequireBotReply: true}
+		if err := s.Group.Enqueue(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+		m.FromMe, m.ID, m.Original = true, "outgoing", "Thank you!"
+		if err := s.Group.Enqueue(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+		body = request("GET", "/clients", nil, cookie).Body.String()
+		if !strings.Contains(body, `href="/clients?view=1"`) || !strings.Contains(body, "1 to review") {
+			t.Fatalf("conversation missing: %s", body)
+		}
+		body = request("GET", view, nil, cookie).Body.String()
+		for _, want := range []string{"Checking &lt;script&gt;now&lt;/script&gt;", "Thank you!", "Needs manual handling", "Mark handled", "Received", "Sent"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("missing %q: %s", want, body)
+			}
+		}
+		if body = request("GET", view+"&manual=1", nil, cookie).Body.String(); strings.Contains(body, "Thank you!") || !strings.Contains(body, "Mark handled") {
+			t.Fatalf("filtered history: %s", body)
+		}
+		review := url.Values{"entry": {"1"}, "action": {"handled"}}
+		if res := request("POST", view, review, cookie); res.Code != http.StatusForbidden {
+			t.Fatalf("missing CSRF: %d", res.Code)
+		}
+		review.Set("csrf", match[1])
+		if res := request("POST", view, review, cookie); res.Code != http.StatusSeeOther || !strings.Contains(res.Header().Get("Location"), "view=1") {
+			t.Fatalf("review: %d %s", res.Code, res.Body)
+		}
+		if body = request("GET", view, nil, cookie).Body.String(); !strings.Contains(body, "Reopen") || strings.Contains(body, "Mark handled") {
+			t.Fatalf("handled: %s", body)
+		}
+		review.Set("action", "reopen")
+		if res := request("POST", view, review, cookie); res.Code != http.StatusSeeOther {
+			t.Fatalf("reopen: %d %s", res.Code, res.Body)
+		}
+	})
 	if res := request("POST", "/food-polls/test", url.Values{"csrf": {match[1]}}, nil); res.Code != http.StatusSeeOther || testPolls != 0 {
 		t.Fatalf("unauthenticated request triggered a test poll: status %d, sends %d", res.Code, testPolls)
 	}

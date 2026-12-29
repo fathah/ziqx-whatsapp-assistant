@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{.Title}} · Ziqxy</title>
+  <title>{{if .ClientView}}{{.Client.Name}} · {{end}}{{.Title}} · Ziqxy</title>
   <link rel="stylesheet" href="/admin.css">
   <script src="/admin.js" defer></script>
 </head>
@@ -15,6 +15,7 @@
         <a href="/tasks" {{if eq .Title "Tasks"}}aria-current="page"{{end}}>Tasks</a>
         <a href="/reminders" {{if eq .Title "Reminders"}}aria-current="page"{{end}}>Reminders</a>
         <a href="/people" {{if eq .Title "People"}}aria-current="page"{{end}}>People</a>
+        <a href="/clients" {{if eq .Title "Clients"}}aria-current="page"{{end}}>Clients</a>
         <a href="/memory" {{if eq .Title "Memory"}}aria-current="page"{{end}}>Memory</a>
         <a href="/knowledge" {{if eq .Title "Knowledge base"}}aria-current="page"{{end}}>Knowledge base</a>
         <a href="/prompts" {{if eq .Title "AI prompts"}}aria-current="page"{{end}}>AI prompts</a>
@@ -29,7 +30,20 @@
     </div>
   </header>
   <main class="wrap dashboard">
-    <h1>{{.Title}}</h1>
+    {{if .ClientView}}
+    <div class="client-profile">
+      <a href="/clients">← Clients</a>
+      <div class="clients-heading"><h1>{{.Client.Name}}</h1><a href="/clients?edit={{.Client.ID}}">Edit client</a></div>
+      <div class="client-details muted">
+        {{with .Client.Company}}<span>{{.}}</span>{{end}}
+        {{with .Client.WhatsApp}}<span>{{.}}</span>{{end}}
+        {{with .Client.Project}}<span>{{.}}</span>{{end}}
+        {{with .Client.Website}}<span>{{.}}</span>{{end}}
+      </div>
+    </div>
+    {{else if and (eq .Title "Clients") (not .ClientEditor)}}
+    <div class="clients-heading"><h1>Clients</h1><a href="/clients?new=1">Add client</a></div>
+    {{else}}<h1>{{.Title}}</h1>{{end}}
     {{if .Message}}<p class="notice" role="alert">{{.Message}}</p>{{end}}
     {{if .Saved}}<p class="notice saved" role="status">Saved.</p>{{end}}
     {{if eq .Title "Dashboard"}}
@@ -115,6 +129,17 @@
       </table></div>
       {{else}}<p class="muted">Nothing is scheduled yet.</p>{{end}}
     </section>
+    {{if .ClientReminders}}
+    <section class="panel">
+      <h2>Client reminders</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Client</th><th scope="col">Approved message</th><th scope="col">Scheduled for</th></tr></thead>
+        <tbody>{{range .ClientReminders}}
+          <tr><td><strong>{{.Name}}</strong></td><td class="memory-preview">{{.Message}}</td><td>{{date .DueAt $.Location}}</td></tr>
+        {{end}}</tbody>
+      </table></div>
+    </section>
+    {{end}}
     {{if .MeetingReminders}}
     <section class="panel">
       <h2>Google Meet reminders</h2>
@@ -141,23 +166,119 @@
     {{else if eq .Title "People"}}
     <section class="panel">
       {{if .People}}
-      <div class="table-wrap"><table>
-        <thead><tr><th scope="col">WhatsApp ID</th><th scope="col">Preferred name</th><th scope="col">Knowledge base</th></tr></thead>
-        <tbody>{{range .People}}
+      <p class="muted">Admins can add <a href="/clients">clients</a>, message them and schedule reminders from approved WhatsApp groups. Dashboard access still requires the admin password.</p>
+      <div class="table-wrap"><table class="people-table">
+        <thead><tr><th scope="col">WhatsApp ID</th><th scope="col">Preferred name</th><th scope="col">Role</th><th scope="col">Actions</th></tr></thead>
+        <tbody>{{range $i, $person := .People}}
+          {{$id := or .PhoneJID .JID}}
           <tr>
-            <td><span class="secondary">{{if .PhoneJID}}{{.PhoneJID}}{{else}}{{.JID}}{{end}}</span></td>
-            <td><form class="name-form" action="/people" method="post">
+            <td><span class="secondary">{{$id}}</span></td>
+            <td>
+              <label for="name-{{$i}}">Preferred name</label>
+              <input form="person-{{$i}}" id="name-{{$i}}" name="name" type="text" maxlength="64" value="{{.Name}}" placeholder="No preferred name" aria-label="Preferred name for {{$id}}">
+            </td>
+            <td>
+              <label for="role-{{$i}}">Role</label>
+              <select form="person-{{$i}}" id="role-{{$i}}" name="role" aria-label="Role for {{$id}}">
+                <option value="user"{{if eq .Role "user"}} selected{{end}}>Normal user</option>
+                <option value="admin"{{if eq .Role "admin"}} selected{{end}}>Admin</option>
+              </select>
+            </td>
+            <td><form id="person-{{$i}}" class="person-actions" action="/people" method="post">
               <input type="hidden" name="csrf" value="{{$.CSRF}}">
               <input type="hidden" name="person" value="{{.JID}}">
-              <input name="name" type="text" maxlength="64" value="{{.Name}}" placeholder="No preferred name" aria-label="Preferred name for {{.JID}}">
-              <button>Save</button>
+              <input type="hidden" name="original_name" value="{{.Name}}">
+              <input type="hidden" name="original_role" value="{{.Role}}">
+              <button aria-label="Save changes for {{$id}}">Save</button>
+              <a href="/knowledge?scope={{printf "contact:%s" .JID | urlquery}}">Edit notes</a>
             </form></td>
-            <td><a href="/knowledge?scope={{printf "contact:%s" .JID | urlquery}}">Edit notes</a></td>
           </tr>
         {{end}}</tbody>
       </table></div>
       {{else}}<p class="muted">People appear here when they interact with Ziqxy or someone tags them in a request.</p>{{end}}
     </section>
+    {{else if eq .Title "Clients"}}
+    {{if .ClientView}}
+    <section class="panel client-thread" aria-label="WhatsApp conversation">
+      <div class="thread-heading">
+        <h2>Messages</h2>
+        <nav class="thread-tabs" aria-label="Filter messages">
+          <a href="/clients?view={{.Client.ID}}" {{if not .ClientManual}}aria-current="page"{{end}}>All messages</a>
+          <a href="/clients?view={{.Client.ID}}&amp;manual=1" {{if .ClientManual}}aria-current="page"{{end}}>Needs review <span>{{.Client.ManualCount}}</span></a>
+        </nav>
+      </div>
+      {{if .ClientHistory}}
+      <div class="thread-order secondary">Newest first{{if .ClientLatest}} · <a href="{{.ClientLatest}}">Back to latest</a>{{end}}</div>
+      <ol class="message-list">
+        {{range .ClientHistory}}
+        <li class="client-message {{.Status}}" id="message-{{.ID}}">
+          <div class="message-meta">
+            <strong>{{if eq .Status "sent"}}Sent{{else}}Received{{end}}</strong>
+            <span>{{date .At $.Location}}</span>
+          </div>
+          {{if eq .Status "manual"}}<span class="badge pending">Needs manual handling</span>{{end}}
+          {{with .Media}}<div class="media-label">📎 {{.}}</div>{{end}}
+          {{with .Text}}<p dir="auto">{{.}}</p>{{end}}
+          {{if or (eq .Status "manual") (eq .Status "handled")}}
+          <form class="message-action" method="post" action="{{$.ClientAction}}">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="entry" value="{{.ID}}">
+            {{if eq .Status "manual"}}
+            <span>Follow up in WhatsApp</span>
+            <button name="action" value="handled">Mark handled</button>
+            {{else}}
+            <span class="badge positive">Handled</span>
+            <button name="action" value="reopen">Reopen</button>
+            {{end}}
+          </form>
+          {{else if .Group}}
+          <div class="secondary">{{if eq .Status "sent"}}Requested in{{else if eq .Status "pending"}}Forwarding to{{else}}Forwarded to{{end}} {{.Group}}</div>
+          {{end}}
+        </li>
+        {{end}}
+      </ol>
+      {{with .ClientOlder}}<div class="thread-more"><a href="{{.}}">Older messages →</a></div>{{end}}
+      {{else}}
+      <p class="thread-empty muted">{{if .ClientManual}}No replies need manual handling.{{else}}No messages recorded for this client yet.{{end}}{{with .ClientLatest}} <a href="{{.}}">Back to latest</a>{{end}}</p>
+      {{end}}
+    </section>
+    {{else}}
+    {{if .ClientEditor}}
+    <section class="panel">
+      <h2>{{if .Client.ID}}Edit client{{else}}Add client{{end}}</h2>
+      <form action="/clients{{if .Client.ID}}?edit={{.Client.ID}}{{end}}" method="post">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <div class="client-fields">
+          <div><label for="client-name">Client name</label><input id="client-name" name="name" value="{{.Client.Name}}" maxlength="120" required></div>
+          <div><label for="client-company">Company name</label><input id="client-company" name="company" value="{{.Client.Company}}" maxlength="120"></div>
+          <div><label for="client-phone">WhatsApp number</label><input id="client-phone" name="whatsapp" type="tel" value="{{.Client.WhatsApp}}" maxlength="50" aria-describedby="client-phone-hint">
+            <span id="client-phone-hint" class="secondary">Numbers without a country code use +91.</span>
+          </div>
+          <div><label for="client-website">Website</label><input id="client-website" name="website" inputmode="url" placeholder="example.com" value="{{.Client.Website}}" maxlength="500"></div>
+          <div><label for="client-project">Project</label><input id="client-project" name="project" value="{{.Client.Project}}" maxlength="240"></div>
+        </div>
+        <div class="form-actions"><button class="primary">Save client</button><a href="/clients">Cancel</a></div>
+      </form>
+    </section>
+    {{end}}
+    <section class="panel">
+      {{if .Clients}}
+      <div class="table-wrap"><table class="clients-table">
+        <thead><tr><th scope="col">Client name</th><th scope="col">Company name</th><th scope="col">WhatsApp number</th><th scope="col">Website</th><th scope="col">Project</th><th scope="col">Action</th></tr></thead>
+        <tbody>{{range .Clients}}
+          <tr>
+            <td><a class="client-name" href="/clients?view={{.ID}}"><strong>{{.Name}}</strong></a>{{if .ManualCount}}<br><span class="badge pending">{{.ManualCount}} to review</span>{{end}}</td>
+            <td data-label="Company">{{or .Company "—"}}</td>
+            <td data-label="WhatsApp"><span>{{or .WhatsApp "—"}}{{if .CheckNumber}}<br><span class="badge pending">Check number</span>{{end}}</span></td>
+            <td data-label="Website">{{or .Website "—"}}</td>
+            <td data-label="Project">{{or .Project "—"}}</td>
+            <td><a href="/clients?edit={{.ID}}" aria-label="Edit {{.Name}}">Edit</a></td>
+          </tr>
+        {{end}}</tbody>
+      </table></div>
+      {{else}}<p class="muted">No clients yet. Add a client here or ask Ziqxy in an approved WhatsApp group using an Admin account.</p>{{end}}
+    </section>
+    {{end}}
     {{else if eq .Title "Memory"}}
     <section class="panel">
       <form class="filter-form" action="/memory" method="get">

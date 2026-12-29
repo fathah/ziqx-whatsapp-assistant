@@ -15,6 +15,10 @@ type Channel struct {
 }
 
 func (s *Service) ObserveGroup(ctx context.Context, jid, name string, present bool) error {
+	if !present {
+		s.sends.Lock()
+		defer s.sends.Unlock()
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -100,6 +104,22 @@ func (s *Service) SetApproval(ctx context.Context, jid string, approved bool) er
 }
 
 func clearPending(ctx context.Context, tx *sql.Tx, jid string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE client_history SET status='manual' WHERE status='pending'
+		AND draft_seq IN (SELECT seq FROM inbox WHERE channel=?)`, jid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_client_forwards WHERE inbox_seq IN
+		(SELECT seq FROM inbox WHERE channel=?)`, jid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE client_replies SET text=NULL, attachment=NULL, retry_at=NULL
+		WHERE retry_at IS NOT NULL AND draft_seq IN (SELECT seq FROM inbox WHERE channel=?)`, jid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE client_drafts SET status=CASE WHEN status='sent' THEN 'closed' ELSE 'cancelled' END,retry_at=NULL
+		WHERE status IN ('pending','queued','sent') AND inbox_seq IN (SELECT seq FROM inbox WHERE channel=?)`, jid); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE inbox_schedule_drafts SET draft='' WHERE draft<>'' AND inbox_seq IN
 		(SELECT seq FROM inbox WHERE channel=?)`, jid); err != nil {
 		return err

@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS assistant_identity (
     id INTEGER PRIMARY KEY CHECK (id=1),
     phone TEXT NOT NULL
 );
-` + foodPollSchema + authReplySchema + taskCompletionSchema + botQuoteSchema + peopleSchema + knowledgeSchema + meetingSchema
+` + foodPollSchema + authReplySchema + taskCompletionSchema + botQuoteSchema + peopleSchema + clientSchema + clientMessageSchema + clientReplySchema + clientHistorySchema + knowledgeSchema + meetingSchema
 
 func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	db, err := sqlite.Open(ctx, path, Schema)
@@ -108,6 +108,9 @@ func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	if err == nil {
 		err = migrateFoodPollTea(ctx, db)
 	}
+	if err == nil {
+		err = migratePersonRoles(ctx, db)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -119,6 +122,8 @@ type Sender interface {
 	Ready() bool
 	NewMessageID() string
 	Send(ctx context.Context, channel, id, text string, mentions []string) error
+	SendReply(ctx context.Context, channel, id, text string, original Message, mentions ...string) error
+	SendAttachment(ctx context.Context, channel, id string, attachment []byte) error
 }
 
 type Service struct {
@@ -139,6 +144,9 @@ type Message struct {
 	QuotedTask, ReplyTo, BotQuote       string
 	SenderAlt                           string
 	QuotedMessages                      []QuotedMessage
+	ClientAttachment                    []byte
+	ClientMedia                         string
+	FromMe, HistoryOnly                 bool
 	Time                                time.Time
 	Mentions                            []string
 	Personal                            bool
@@ -163,11 +171,28 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	if m.Time.Before(now.Add(-24 * time.Hour)) {
 		pending = nil
 	}
+	if m.Personal {
+		// A fast reply can arrive before sendClientMessage commits the send.
+		s.sends.Lock()
+		defer s.sends.Unlock()
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if m.Personal {
+		matched, err := s.recordPrivateMessage(ctx, tx, m, pending != nil)
+		if err != nil {
+			return err
+		}
+		if matched {
+			return tx.Commit()
+		}
+	}
+	if len(m.ClientAttachment) != 0 {
+		return nil
+	}
 	var quote ReplyContext
 	if m.ReplyTo != "" && (pending != nil || m.RequireBotReply) {
 		quote, err = resolveBotReply(ctx, tx, m)
@@ -193,7 +218,7 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 			}
 		}
 	}
-	if m.RequireBotReply && quote.BotMessage == "" {
+	if m.RequireBotReply && quote.BotMessage == "" && quote.forwardSeq == 0 {
 		if m.Personal || len(m.QuotedMessages) == 0 {
 			return nil
 		}
@@ -220,6 +245,17 @@ func (s *Service) Enqueue(ctx context.Context, m Message) error {
 	}
 	if err := s.observePerson(ctx, tx, m.Sender, m.SenderAlt); err != nil {
 		return err
+	}
+	if quote.forwardSeq != 0 {
+		// Keep the private quote out of general reply chains and discard it
+		// as soon as the follow-up has been drafted.
+		if pending != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_client_forwards (inbox_seq,draft_seq,quoted_text)
+				VALUES (?,?,substr(?,1,2000))`, seq, quote.forwardSeq, m.BotQuote); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
 	}
 	for _, jid := range m.Mentions {
 		if err := s.observePerson(ctx, tx, jid, ""); err != nil {
@@ -306,6 +342,12 @@ func (s *Service) Run(ctx context.Context) {
 				return false, nil
 			}
 			if sent, err := s.sendAuthReply(ctx); err != nil || sent {
+				return sent, err
+			}
+			if sent, err := s.sendClientMessage(ctx); err != nil || sent {
+				return sent, err
+			}
+			if sent, err := s.sendClientReply(ctx); err != nil || sent {
 				return sent, err
 			}
 			return s.sendReply(ctx)
@@ -398,6 +440,9 @@ func (s *Service) interpret(ctx context.Context, body string, quote ReplyContext
 	if s.AI == nil {
 		return Action{}, "I need my AI connected before I can answer that."
 	}
+	if a := namedClientAction(body); a.Kind != "" {
+		return a, ""
+	}
 	a, err := s.AI.Interpret(ctx, taskText, quote, now.In(s.Location), s.Location.String(), history, mentionCount)
 	switch {
 	case errors.Is(err, ErrNoAction):
@@ -452,16 +497,19 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 	var quote ReplyContext
 	var replyChain, messageID string
 	var draftJSON sql.NullString
-	var personal bool
+	var personal, clientConfirmation bool
+	var forwardedText string
 	err := s.DB.QueryRowContext(ctx, `SELECT i.seq, i.channel, i.message_id, i.body, i.received_at, i.assignees, c.personal,
 		i.sender, COALESCE(e.task_id,0), COALESCE(e.sender_alt,''), COALESCE(q.text,''),
 		COALESCE(b.text,''), COALESCE(b.earlier_request,''), COALESCE(b.earlier_request_at,0), COALESCE(b.task_id,0),
 		COALESCE(b.source_seq,0), d.draft, COALESCE(r.chain,'[]'), COALESCE(m.meeting_id,0), COALESCE(m.needs_time,0),
-		COALESCE(linked_meeting.starts_at,0)
+		COALESCE(linked_meeting.starts_at,0), EXISTS(SELECT 1 FROM client_drafts WHERE inbox_seq=b.source_seq),
+		COALESCE(f.draft_seq,0),COALESCE(f.quoted_text,'')
 		FROM inbox i JOIN channels c ON i.channel=c.jid
 		LEFT JOIN task_completion_events e ON i.seq=e.inbox_seq
 		LEFT JOIN inbox_task_quotes q ON i.seq=q.inbox_seq
 		LEFT JOIN inbox_bot_quotes b ON i.seq=b.inbox_seq
+		LEFT JOIN inbox_client_forwards f ON i.seq=f.inbox_seq
 		LEFT JOIN inbox_schedule_drafts d ON b.source_seq=d.inbox_seq
 		LEFT JOIN inbox_reply_chains r ON i.seq=r.inbox_seq
 		LEFT JOIN inbox_meeting_quotes m ON i.seq=m.inbox_seq
@@ -470,32 +518,40 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		  AND c.approved=1 AND c.present=1
 		ORDER BY i.seq LIMIT 1`).Scan(&seq, &channel, &messageID, &body, &received, &storedMentions, &personal, &sender, &completionID, &senderAlt,
 		&quote.QuotedTask, &quote.BotMessage, &quote.EarlierRequest, &quote.EarlierRequestAt, &quote.TaskID, &quote.sourceSeq, &draftJSON, &replyChain,
-		&quote.MeetingID, &quote.MeetingNeedsTime, &quote.MeetingStartsAt)
+		&quote.MeetingID, &quote.MeetingNeedsTime, &quote.MeetingStartsAt, &clientConfirmation, &quote.forwardSeq, &forwardedText)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if replyChain == "[]" {
-		quote.Chain, err = loadReplyChain(ctx, s.DB, channel, sender, messageID)
-	} else {
-		err = json.Unmarshal([]byte(replyChain), &quote.Chain)
-	}
-	if err != nil {
-		return false, err
-	}
-
 	var action Action
+	var client Client
+	var draft clientDraft
 	var output string
 	var assignees []string
 	var reminder int64
 	var resumed, nextDraft *scheduleDraft
 	now := time.Now()
 	name, setName := requestedName(body)
-	nameRequest := setName || asksName(body)
+	regularRequest := !clientConfirmation && quote.forwardSeq == 0 && completionID == 0
+	nameRequest := regularRequest && (setName || asksName(body))
 	meeting := requestedMeeting(body, quote)
-	if completionID == 0 && !nameRequest {
+	if quote.forwardSeq != 0 {
+		draft, output, err = s.prepareClientFollowup(ctx, quote.forwardSeq, sender, body, forwardedText)
+		if err != nil {
+			return false, err
+		}
+	}
+	if regularRequest && !nameRequest {
+		if replyChain == "[]" {
+			quote.Chain, err = loadReplyChain(ctx, s.DB, channel, sender, messageID)
+		} else {
+			err = json.Unmarshal([]byte(replyChain), &quote.Chain)
+		}
+		if err != nil {
+			return false, err
+		}
 		if s.AI != nil && len(body) <= maxRequestBytes {
 			ctx, err = s.withKnowledge(ctx, channel, sender, personal)
 			if err != nil {
@@ -513,7 +569,7 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	if completionID == 0 && !nameRequest && meeting.action == "" {
+	if regularRequest && !nameRequest && meeting.action == "" {
 		command, _, _ := strings.Cut(strings.TrimSpace(body), " ")
 		isTaskCommand := strings.EqualFold(command, "/task")
 		if draftJSON.Valid && len(body) <= maxRequestBytes && !isTaskCommand {
@@ -553,10 +609,27 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			}
 		}
 		now = time.Now()
-		if personal && action.Kind != "" && action.Kind != Memory {
+		if action.Kind == ContactClient || action.Kind == RemindClient {
+			if personal {
+				output = "Ask me to message the client in an approved group."
+			} else {
+				draft, output, err = s.prepareClientDraft(ctx, sender, body, time.Unix(received, 0), action)
+				if err != nil {
+					return false, err
+				}
+			}
+		} else if action.Kind == AddClient {
+			if personal {
+				output = "Ask me to add the client in an approved group."
+			} else {
+				client, output, err = s.prepareClient(ctx, sender, body)
+				if err != nil {
+					return false, err
+				}
+			}
+		} else if personal && action.Kind != "" && action.Kind != Memory {
 			output = "I keep tasks and reminders in the group where they were added."
-		}
-		if output == "" && action.Kind != "" {
+		} else if output == "" && action.Kind != "" {
 			if action.Kind == Create && len(assignees) > 0 {
 				action.Kind = CreateReminder
 				tomorrow := now.In(s.Location).AddDate(0, 0, 1)
@@ -617,7 +690,17 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		}
 	}
 	var linkedID string
-	if completionID != 0 {
+	if clientConfirmation {
+		output, err = s.confirmClientDraft(ctx, tx, quote.sourceSeq, seq, sender, body)
+		if err != nil {
+			return false, err
+		}
+	} else if draft.Message != "" {
+		output, err = s.saveClientDraft(ctx, tx, seq, sender, draft)
+		if err != nil {
+			return false, err
+		}
+	} else if completionID != 0 {
 		output, err = s.completeFromTaskMessage(ctx, tx, channel, sender, senderAlt, completionID, now.Unix())
 		if err != nil {
 			return false, err
@@ -630,8 +713,13 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-	} else if meeting.action != "" && output == "" {
+	} else if regularRequest && meeting.action != "" && output == "" {
 		output, linkedID, err = s.applyMeeting(ctx, tx, channel, meeting, now.Unix())
+		if err != nil {
+			return false, err
+		}
+	} else if action.Kind == AddClient && output == "" {
+		output, err = addClientFromGroup(ctx, tx, sender, client)
 		if err != nil {
 			return false, err
 		}
@@ -657,6 +745,11 @@ func (s *Service) process(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_schedule_drafts (inbox_seq, draft) VALUES (?, ?)`, seq, string(data)); err != nil {
+			return false, err
+		}
+	}
+	if quote.forwardSeq != 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inbox_client_forwards WHERE inbox_seq=?`, seq); err != nil {
 			return false, err
 		}
 	}

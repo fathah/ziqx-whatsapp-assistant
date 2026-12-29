@@ -13,6 +13,9 @@ import (
 type Kind string
 
 const (
+	AddClient       Kind = "add_client"
+	ContactClient   Kind = "contact"
+	RemindClient    Kind = "client_reminder"
 	Create          Kind = "create"
 	CreateReminder  Kind = "create_reminder"
 	AnnualReminder  Kind = "annual_reminder"
@@ -32,6 +35,7 @@ const (
 
 type Action struct {
 	Kind            Kind
+	ClientName      string `json:",omitempty"`
 	Title           string
 	Titles          []string `json:",omitempty"`
 	TaskID          int64

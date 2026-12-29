@@ -2,9 +2,13 @@ package group
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"ziqx/whatsapp-assistant/internal/sqlite"
 )
 
 func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
@@ -28,6 +32,9 @@ func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
 	}
 	request(Message{Channel: chat, Sender: author, ID: "tag", Body: "/task add Check inventory", Mentions: []string{phone}},
 		"👤 Assigned to the tagged folks")
+	if err := s.UpdatePerson(ctx, phone, nil, new("admin")); err != nil {
+		t.Fatal(err)
+	}
 	request(Message{Channel: lid, Sender: lid, SenderAlt: phone, ID: "fathah", Body: "call me as Fathah", Personal: true},
 		"I’ll call you Fathah")
 	request(Message{Channel: chat, Sender: author, ID: "first", Body: "/task add Send invoice", Mentions: []string{phone}},
@@ -36,10 +43,10 @@ func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
 	request(Message{Channel: chat, Sender: lid, ID: "hello", Body: "hello"}, "Hey Boss")
 
 	people, err := s.People(ctx)
-	if err != nil || len(people) != 2 || people[0] != (Person{JID: lid, PhoneJID: phone, Name: "Boss"}) {
+	if err != nil || len(people) != 2 || people[0] != (Person{JID: lid, PhoneJID: phone, Name: "Boss", Role: "admin"}) || people[1].Role != "user" {
 		t.Fatalf("unexpected people: %+v (%v)", people, err)
 	}
-	if err := s.SetPersonName(ctx, phone, "Fathah K", time.Now().Unix()); err != nil {
+	if err := s.UpdatePerson(ctx, phone, new("Fathah K"), nil); err != nil {
 		t.Fatal(err)
 	}
 	request(Message{Channel: chat, Sender: author, ID: "reassign", Body: "change task #2 to [member 1]", Mentions: []string{lid}},
@@ -53,6 +60,69 @@ func TestPreferredNamesFollowWhatsAppIdentity(t *testing.T) {
 	reminder := sender.sent[len(sender.sent)-1]
 	if !strings.Contains(reminder.text, "Hey Fathah K") || len(reminder.mentions) != 1 || reminder.mentions[0] != lid {
 		t.Fatalf("name or native tag missing from reminder: %+v", reminder)
+	}
+}
+
+func TestPersonRoleMigrationAndMerge(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "assistant.db")
+	oldSchema := strings.Replace(Schema, personRoleColumn+",", "", 1)
+	oldSchema = strings.Replace(oldSchema, personRoleUpdatedColumn+",", "", 1)
+	oldDB, err := sqlite.Open(ctx, path, oldSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lid, phone = "222@lid", "91900000222@s.whatsapp.net"
+	_, err = oldDB.ExecContext(ctx, `INSERT INTO people (jid, name, named_at) VALUES (?, 'Ada', 1), (?, '', 0)`, lid, phone)
+	oldDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Service{DB: db}
+	if people, err := s.People(ctx); err != nil || len(people) != 2 || people[0].Name != "Ada" || people[0].Role != "user" || people[1].Role != "user" {
+		t.Fatalf("legacy people after upgrade: %+v (%v)", people, err)
+	}
+	if err := s.UpdatePerson(ctx, "123@lid", nil, new("admin")); !errors.Is(err, ErrUnknownPerson) {
+		t.Fatalf("updating unknown person: %v", err)
+	}
+	if err := s.UpdatePerson(ctx, lid, nil, new("admin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdatePerson(ctx, phone, nil, new("admin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdatePerson(ctx, phone, nil, new("user")); err != nil {
+		t.Fatal(err)
+	}
+	// Re-saving a name with the previous role must not supersede the newer demotion.
+	if err := s.UpdatePerson(ctx, lid, new("Ada K"), new("admin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enqueue(ctx, Message{Channel: lid, Sender: lid, SenderAlt: phone, Personal: true, ID: "link", Time: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	people, err := s.People(ctx)
+	if err != nil || len(people) != 1 || people[0] != (Person{JID: lid, PhoneJID: phone, Name: "Ada K", Role: "user"}) {
+		t.Fatalf("latest role and name after merge: %+v (%v)", people, err)
+	}
+	if err := s.UpdatePerson(ctx, phone, nil, new("admin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.DB, err = OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DB.Close()
+	if people, err := s.People(ctx); err != nil || len(people) != 1 || people[0].Role != "admin" || people[0].Name != "Ada K" {
+		t.Fatalf("role changed via phone after restart: %+v (%v)", people, err)
 	}
 }
 

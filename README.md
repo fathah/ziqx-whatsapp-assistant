@@ -49,11 +49,48 @@ Tasks default to P4 when Jev is unavailable or returns no priority. Existing tas
 
 Say `@ziqxy change task #1 to P1` to override the priority of an open task in that group. You can also use WhatsApp **Reply** on Ziqxy’s task confirmation, assignment message, or reminder and send `change to P1`. Use any level from P1 to P5. The new interval applies from the last successful reminder, or after the first reminder if it is still pending. If the new interval has already elapsed, the reminder is due at the next scheduler check.
 
-The assistant never selects another chat based on a name in a prompt. Group memory, tasks, and reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
+Group memory, tasks, and group reminders are keyed by the WhatsApp group ID. Private chat memory is keyed by the sender’s WhatsApp identity. An admin can explicitly confirm a private message to a saved client. Group approvals prevent task actions, replies, and reminders in pending groups. Revoking a group clears its queued actions and replies while retaining its stored history. The stored assistant data is bound to the linked assistant account.
 
 ## Dashboard
 
-The top navigation opens separate pages for tasks, reminders, people, memory, the knowledge base, and AI prompts. In **People**, admins can edit the same preferred name a contact sets on WhatsApp. The directory includes senders and people tagged in requests, including those in previously saved activity.
+In **People**, edit a contact’s preferred name or choose **Normal user** or **Admin**, then select **Save** on that row. The directory includes senders and people tagged in requests. Existing and new contacts start as Normal users. The role follows the WhatsApp contact across groups. Admins can add clients, message them and schedule client reminders from approved groups. Panel access still requires the admin password, and WhatsApp group permissions stay unchanged.
+
+### Clients
+
+Use **Clients → Add client** to save a client name, company name, WhatsApp number, website and project. Only the client name is required. Select **Edit** to complete or correct any record. The directory is shared across approved groups and is visible in the web panel.
+
+With `TYPESAFE_API_KEY` configured, someone marked **Admin** in **People** can add a client from any approved WhatsApp group. For example, send `Hey @ziqxy add Abdullah as a client and link him to ABC LLP. His number is 9876543210, website example.com, project Mobile App.` Jev identifies the request and selects details from that message. The assistant confirms in the same group. If it cannot read the details confidently, resend the request with the fields clearly labeled.
+
+Local numbers default to `+91`. For other countries, include a leading `+` and the country code. A nine-digit local number is saved as supplied with `+91` and marked **Check number**. A repeated WhatsApp number leaves the existing record unchanged. Use **Edit** in the panel to update it.
+
+### Client messages and reminders
+
+Configure the text provider and use a saved client’s name in an approved group. Correct any **Check number** warning before sending. Ziqxy uses the text provider to draft the message and looks up the recipient locally. The group sees the draft, the matching client names, their companies and the last four digits of each number.
+
+- `@ziqxy ask Abdullah about the project update` prepares a direct WhatsApp message. Use WhatsApp **Reply** on the draft and type `send` to approve it.
+- `@ziqxy remind Abdullah about the payment tomorrow at 9am` previews a one-time reminder with its delivery date and time in `TIMEZONE`. Reply `schedule` to approve it. Pending deliveries appear under **Reminders → Client reminders** and survive restarts.
+- If several clients match, reply with the listed number, such as `1`. This both selects the client and approves the displayed message for immediate or scheduled delivery.
+
+Only the requesting admin can confirm. Reply within 30 minutes and before the scheduled time. Reply `cancel` to the original draft to discard it or cancel a pending delivery. Ziqxy checks the admin role, group approval and selected contact again before sending. If WhatsApp is offline at the scheduled time, delivery waits for reconnection.
+
+### Client conversations
+
+Click a name in **Clients** to open that client's conversation, newest first. **Older messages** shows the next page. The directory shows how many replies need review. In the conversation, **Needs review** filters to highlighted messages that could not be forwarded. Follow up in WhatsApp, then select **Mark handled**. **Reopen** puts the reply back in the review list. These controls only change the dashboard.
+
+The panel saves text, captions, media labels and timestamps for saved clients in SQLite, separately from assistant memory. It includes confirmed sends and manual messages reported by the linked WhatsApp account. Open WhatsApp for the original attachments. Previously recorded outgoing deliveries appear on upgrade. Older incoming texts cleared after forwarding and messages the assistant never received cannot be recovered from its database.
+
+When Abdullah answers, Ziqxy forwards his message to the originating group, quotes the admin’s request, and tags the requesting admin. Photos, videos, documents, voice notes and stickers follow the tagged message. View-once media and ZAUTH codes are excluded.
+
+- With WhatsApp **Reply**, Ziqxy checks the quoted message ID and the client’s WhatsApp identity. This works even after 24 hours.
+- For ordinary private texts and attachments, Ziqxy checks successful sends to that number in the 24 hours before the client’s message. If all came from one group and one requesting admin for the same saved client, Ziqxy uses the latest request. This includes separate short messages and receipts. The window starts with each successful outbound send, including scheduled reminders.
+- If different groups or admins contacted the client during that window, Ziqxy leaves unquoted replies in the private WhatsApp chat for manual handling. It sends no question to the client and forwards nothing to a group.
+- Without a recent send, ordinary unquoted messages stay private. Direct assistant commands and replies to unrelated messages stay out of this fallback.
+
+The tagged admin can use **Reply** on the forwarded notification or its attachment and type `thank him and ask for the link`. No wake word is needed. Ziqxy drafts a reply for the same saved client. Reply `send` to that new draft within 30 minutes to deliver it, or `cancel` to discard it. Each follow-up requires fresh confirmation.
+
+Forwarding requires an approved group and an active Admin role for the requester. Revoking group approval closes existing client reply routes. Forwarding alone bypasses AI and assistant memory. When the admin asks for a draft, the text provider receives the client’s name, the previous outbound text, any client text in the quoted notification, and the admin’s instruction. Attachments stay out of the drafting request.
+
+### Memory, knowledge and prompts
 
 Use **Memory** to filter saved messages by chat, sender, or search text. An edit updates the text returned by memory search and used in future recent-chat context. Use **Knowledge base** to edit reference notes for a group or contact. Jev and the text model receive the current group’s notes and the sender’s contact notes for their requests. Use **AI prompts** to edit the instructions for individual Jev questions and for the text model’s conversation and task extraction. Saved changes take effect on subsequent requests.
 

@@ -35,6 +35,11 @@ func TestWakeWordAndNativeAssignee(t *testing.T) {
 	if _, ok := adapter.inbound(event, bot, botLID); ok {
 		t.Fatal("a partial wake word activated the bot")
 	}
+	event.Message.ExtendedTextMessage.Text = proto.String("hey @ ziqxy add abdullah as client and link to ABC LLP his number is 987654321")
+	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.RequireBotReply ||
+		message.Body != "hey  add abdullah as client and link to ABC LLP his number is 987654321" {
+		t.Fatalf("spaced wake word was missed: %+v %v", message, ok)
+	}
 	event.Message.ExtendedTextMessage.Text = proto.String("@88888888 what is EPF?")
 	event.Message.ExtendedTextMessage.ContextInfo.MentionedJID = []string{botLID.String()}
 	if message, ok := adapter.inbound(event, bot, botLID); !ok || message.Body != "what is EPF?" || len(message.Mentions) != 0 {

@@ -159,8 +159,9 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	}
 	directAssignment := assignToSender || len(recipients) > 0
 	criteria := map[group.Kind]string{
+		group.AddClient:       "An explicit request in the current message to register a client or customer in the client directory, e.g. 'add Sam as a client at Example Ltd'. Excludes tasks, reminders, questions, discussing clients, and adding people to a WhatsApp group.",
 		group.Create:          "Add or assign work without a date or clock time. A notice like BSNL WiFi is due with a mentioned person counts as assigning a payment task.",
-		group.OneTimeReminder: "Schedule one future event, one-time reminder, or new task with a date or time. Includes short event notes and timed assignments like 'dentist Friday' or 'assign [member 1] to call our supplier tomorrow at 4 PM'. A clock time by itself can mean today. Use self_reminder for a request to remind the sender to do a task.",
+		group.OneTimeReminder: "Schedule a group event, one-time group reminder, or new task with a date or time. Includes short event notes and timed assignments like 'dentist Friday' or 'assign [member 1] to call our supplier tomorrow at 4 PM'. Use self_reminder for the sender's own task and client_reminder to remind a person identified by name.",
 		selfReminder:          "The sender asks Ziqxy to remind them, the sender, to do a one-time task. Examples: 'remind me to send the invoice tomorrow at 9am', 'can you remind me to do this tomorrow at 9am', or 'give me a nudge to call the supplier on Friday'. Applies even when the task or time needs clarification. Excludes reminders addressed to others or everyone, requests merely about an event, recurring reminders, and reported speech about what someone else asked.",
 		group.AnnualReminder:  "Request to be reminded every year on a specific month and day, such as an annual domain renewal.",
 		group.CancelReminder:  "Explicit request to cancel a specific standalone reminder by number.",
@@ -173,7 +174,8 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 		group.Complete:        "Explicit request to mark an existing numbered task done.",
 		group.List:            "Request to list the open tasks.",
 		group.Memory:          "Request to find or recall earlier messages that were addressed to the assistant in this group.",
-		"contact":             "Directly asking Ziqxy to notify or message another person, such as 'Inform CEO'. Excludes explicit requests to record a task or schedule a reminder, and questions asking the assistant to tell the sender something.",
+		group.ContactClient:   "Directly asking Ziqxy to contact, message, inform or ask a person something, such as 'ask Abdullah about the project update', 'text Priya for an ETA' or 'inform CEO'. Includes requests to draft a WhatsApp message. Excludes requests to add a task, schedule a reminder, or answer the sender's own question.",
+		group.RemindClient:    "Ask Ziqxy to remind a named person or send them a message later, e.g. 'remind Abdullah about payment tomorrow at 9am'. Includes missing time. Excludes reminders for me, us, everyone or a tagged [member 1], and reminders for me to contact someone.",
 		"group_admin":         "Direct request for Ziqxy to remove, ban, add, or promote a WhatsApp group member. An explicit request to track a human's task is not a direct moderation request.",
 		"other":               "Background information, unrelated content, mixed requests, or an unclear message. Just talking about Ziqxy, even if mentioned by name, does not necessarily ask the assistant to do anything.",
 	}
@@ -250,6 +252,8 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 	}
 	owner := answers["owner"]
 	switch answer.Choice {
+	case group.AddClient, group.ContactClient, group.RemindClient:
+		return group.Action{Kind: answer.Choice}, nil
 	case group.Reassign:
 		id, ok := reply.TaskIDForReply(text)
 		if !ok {
@@ -270,8 +274,6 @@ func (c *Client) Interpret(ctx context.Context, text string, reply group.ReplyCo
 			return action, nil
 		}
 		return group.Action{Kind: group.Chat, Reply: fmt.Sprintf("Who should take task #%d? Send “assign task #%d to” followed by their @mention, “me”, or “everyone”.", id, id)}, nil
-	case "contact":
-		return group.Action{Kind: group.Chat, Reply: "Want me to save that as a task? Tag someone if you want them to take it."}, nil
 	case "group_admin":
 		return group.Action{Kind: group.Chat, Reply: "A group admin can handle that from the WhatsApp group info."}, nil
 	}
